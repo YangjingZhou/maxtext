@@ -188,6 +188,122 @@ def init_hyper_connection_streams(
   return shard_batch(pin_hidden_minor_layout(streams), sharding)
 
 
+# ---- Fused hyper-connection path (hc_fused) ---------------------------------------------------------------------
+# The reference path reshapes the [..., hc_count * emb_dim] residual to [..., hc_count, emb_dim] and lets autodiff
+# differentiate a float32 RMSNorm. On TPU that materializes float32 copies of the whole 4-stream residual (the
+# normalized x saved for the backward pass, the squared input, the norm-backward intermediates) and inserts layout
+# copies between the 2-D and 4-D views. The fused path below computes the same math on emb_dim-wide, lane-aligned
+# slices of the 2-D tensor (no 4-D reshape), keeps every full-size tensor in the input/compute dtype, saves only
+# per-token statistics plus the low-rank activations and the stream gate, and recomputes `normed` in the backward
+# pass inside the fusions that consume it.
+
+
+def _hc_slices(a: jax.Array, k: int, e: int) -> list[jax.Array]:
+  return [a[..., i * e : (i + 1) * e] for i in range(k)]
+
+
+def _hc_replicated(v: jax.Array) -> jax.Array:
+  """Replicates a small parameter vector before it is sliced per stream.
+
+  The norm scale is FSDP-sharded along its only axis; slicing the sharded vector into emb_dim-wide pieces makes
+  GSPMD emit many tiny collective-permutes. One all-gather of the (40 KiB) vector is cheaper.
+  """
+  mesh = jax.sharding.get_abstract_mesh()
+  if mesh.empty or mesh.size <= 1 or any(t == jax.sharding.AxisType.Explicit for t in mesh.axis_types):
+    return v
+  return jax.lax.with_sharding_constraint(v, jax.sharding.PartitionSpec())
+
+
+def _hc_mm(a: jax.Array, w: jax.Array, precision: Any) -> jax.Array:
+  """a @ w over the last axis of `a`, as nnx.Linear computes it."""
+  return jax.lax.dot_general(a, w, (((a.ndim - 1,), (0,)), ((), ())), precision=precision)
+
+
+def _hc_mm_t(a: jax.Array, w: jax.Array, precision: Any) -> jax.Array:
+  """a @ w.T over the last axis of `a`."""
+  return jax.lax.dot_general(a, w, (((a.ndim - 1,), (1,)), ((), ())), precision=precision)
+
+
+def _hc_wgrad(a: jax.Array, g: jax.Array, precision: Any) -> jax.Array:
+  """Kernel cotangent of `a @ w`: contracts all leading (token) axes of `a` and `g`."""
+  lead = tuple(range(a.ndim - 1))
+  return jax.lax.dot_general(a, g, ((lead, lead), ((), ())), precision=precision)
+
+
+def _hc_pre_forward(cfg, x, scale, w_down, w_up, w_inject):
+  """Shared forward: returns outputs and the residuals for the backward pass."""
+  k, e, eps, dt, prec, with_inject = cfg
+  f32 = jnp.float32
+  x_s = [xs.astype(f32) for xs in _hc_slices(x, k, e)]
+  rstd = [jax.lax.rsqrt(jnp.mean(jnp.square(xs), axis=-1, keepdims=True) + eps) for xs in x_s]
+  gain = _hc_slices(1.0 + _hc_replicated(scale).astype(f32), k, e)
+  normed_s = [(xs * r * g).astype(x.dtype) for xs, r, g in zip(x_s, rstd, gain)]
+  normed_c = jnp.concatenate(normed_s, -1).astype(dt)
+  pre_down = _hc_mm(normed_c, w_down.astype(dt), prec)
+  down = jax.nn.silu(pre_down / k)
+  up = jax.nn.sigmoid(_hc_mm(down, w_up.astype(dt), prec))
+  prods = [us * ns for us, ns in zip(_hc_slices(up, k, e), normed_s)]
+  acc = prods[0].astype(f32)
+  for p_ in prods[1:]:
+    acc = acc + p_.astype(f32)
+  mixed = (acc / k).astype(prods[0].dtype).astype(x.dtype)
+  logit_inj, inject = None, None
+  if with_inject:
+    logit_inj = _hc_mm(normed_c, w_inject.astype(dt), prec)
+    inject = (2.0 * jax.nn.sigmoid(logit_inj / k)).astype(x.dtype)
+  res = (x, jnp.concatenate(rstd, -1), scale, w_down, w_up, w_inject, pre_down, down, up, logit_inj)
+  return (mixed, inject), res
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(0,))
+def _hc_pre(cfg, x, scale, w_down, w_up, w_inject):
+  return _hc_pre_forward(cfg, x, scale, w_down, w_up, w_inject)[0]
+
+
+def _hc_pre_bwd(cfg, res, cts):
+  k, e, _, dt, prec, with_inject = cfg
+  x, rstd, scale, w_down, w_up, w_inject, pre_down, down, up, logit_inj = res
+  d_mixed, d_inject = cts
+  f32 = jnp.float32
+  # Everything full-size is recomputed per emb_dim-wide stream slice from the residual-dtype input and the
+  # per-token statistics, so XLA can fuse it into the consumers instead of materializing float32 copies.
+  rstd_s = [rstd[..., i : i + 1] for i in range(k)]
+  gain = _hc_slices(1.0 + _hc_replicated(scale).astype(f32), k, e)
+  xhat = [xs.astype(f32) * r for xs, r in zip(_hc_slices(x, k, e), rstd_s)]
+  normed_s = [(xh * g).astype(x.dtype) for xh, g in zip(xhat, gain)]
+  normed_c = jnp.concatenate(normed_s, -1).astype(dt)
+  up_s = [us.astype(f32) for us in _hc_slices(up, k, e)]
+  # Stream mix: mixed = mean_k(up_k * normed_k).
+  dm = d_mixed.astype(f32) / k
+  dz_up = jnp.concatenate([(dm * ns.astype(f32) * us * (1.0 - us)).astype(dt) for ns, us in zip(normed_s, up_s)], -1)
+  d_down = _hc_mm_t(dz_up, w_up.astype(dt), prec)
+  dw_up = _hc_wgrad(down, dz_up, prec)
+  z = pre_down.astype(f32) / k
+  sz = jax.nn.sigmoid(z)
+  dz_down = (d_down.astype(f32) * sz * (1.0 + z * (1.0 - sz)) / k).astype(dt)
+  dw_down = _hc_wgrad(normed_c, dz_down, prec)
+  d_lin = _hc_mm_t(dz_down, w_down.astype(dt), prec).astype(f32)
+  dw_inject = None
+  if with_inject:
+    si = jax.nn.sigmoid(logit_inj.astype(f32) / k)
+    dz_inj = (d_inject.astype(f32) * 2.0 * si * (1.0 - si) / k).astype(dt)
+    dw_inject = _hc_wgrad(normed_c, dz_inj, prec).astype(w_inject.dtype)
+    d_lin = d_lin + _hc_mm_t(dz_inj, w_inject.astype(dt), prec).astype(f32)
+  lead = tuple(range(x.ndim - 1))
+  dx_s, d_scale_s = [], []
+  for i, (xh, g, us, r) in enumerate(zip(xhat, gain, up_s, rstd_s)):
+    # One rounding of d(normed) to the residual dtype (the reference accumulates it in that dtype too).
+    dn = (dm * us + d_lin[..., i * e : (i + 1) * e]).astype(x.dtype).astype(f32)
+    d_scale_s.append(jnp.sum(dn * xh, axis=lead))
+    dxh = dn * g
+    dx_s.append((r * (dxh - xh * jnp.mean(dxh * xh, axis=-1, keepdims=True))).astype(x.dtype))
+  d_scale = _hc_replicated(jnp.concatenate(d_scale_s, -1)).astype(scale.dtype)
+  return jnp.concatenate(dx_s, -1), d_scale, dw_down.astype(w_down.dtype), dw_up.astype(w_up.dtype), dw_inject
+
+
+_hc_pre.defvjp(lambda cfg, *args: _hc_pre_forward(cfg, *args), _hc_pre_bwd)
+
+
 class Qwen3_8GatedResidual(nnx.Module):
   """4-stream Gated Residual (Hyper-Connection) module."""
 
@@ -201,10 +317,12 @@ class Qwen3_8GatedResidual(nnx.Module):
       eps: float = 1e-6,
       dtype: Any = jnp.bfloat16,
       weight_dtype: Any = jnp.bfloat16,
+      fused: bool = False,
       rngs: nnx.Rngs,
   ):
     self.emb_dim, self.hc_count = emb_dim, hc_count
     self.hc_lowrank, self.use_combine = hc_lowrank, use_combine
+    self.fused, self.eps = fused, eps
     self.dtype, self.weight_dtype = dtype, weight_dtype
 
     hc_dim = hc_count * emb_dim
@@ -226,7 +344,22 @@ class Qwen3_8GatedResidual(nnx.Module):
     """Mixes multiple residual streams into a single representation."""
     if hyper_input.shape[-1] != self.hc_count * self.emb_dim:
       raise ValueError(f"Expected {self.hc_count * self.emb_dim} features, got {hyper_input.shape[-1]}.")
-    return self._mix(pin_hidden_minor_layout(self.hc_norm(hyper_input)), hyper_input.dtype)
+    if self.fused:
+      return self._fused_pre(hyper_input, with_inject=False)[0]
+    return self._mix(self.hc_norm(hyper_input), hyper_input.dtype)
+
+  def _fused_pre(self, hyper_input: jax.Array, *, with_inject: bool) -> tuple[jax.Array, jax.Array | None]:
+    lin = self.input_mix_weight_down
+    cfg = (self.hc_count, self.emb_dim, float(self.eps), jnp.dtype(lin.dtype), lin.precision, with_inject)
+    w_inject = self.block_inject_weight.kernel[...] if with_inject else None
+    return _hc_pre(
+        cfg,
+        hyper_input,
+        self.hc_norm.scale[...],
+        lin.kernel[...],
+        self.input_mix_weight_up.kernel[...],
+        w_inject,
+    )
 
   def before_block(self, hyper_input: jax.Array) -> tuple[jax.Array, jax.Array]:
     """Pre-block transformation computing mixed input and injection weights."""
@@ -234,7 +367,9 @@ class Qwen3_8GatedResidual(nnx.Module):
       raise ValueError(f"Expected {self.hc_count * self.emb_dim} features, got {hyper_input.shape[-1]}.")
     if self.block_inject_weight is None:
       raise ValueError("block_inject_weight is None (use_combine=False).")
-    normed = pin_hidden_minor_layout(self.hc_norm(hyper_input))
+    if self.fused:
+      return self._fused_pre(hyper_input, with_inject=True)
+    normed = self.hc_norm(hyper_input)
     inject = (2.0 * jax.nn.sigmoid(self.block_inject_weight(normed) / self.hc_count)).astype(hyper_input.dtype)
     return self._mix(normed, hyper_input.dtype), inject
 
@@ -245,6 +380,11 @@ class Qwen3_8GatedResidual(nnx.Module):
       injection_weights: jax.Array,
   ) -> jax.Array:
     """Injects block output into hyper-connection residual streams."""
+    if self.fused:
+      # Same products and adds on emb_dim-wide slices of the 2-D residual (no [..., hc_count, emb_dim] relayout).
+      k, e = self.hc_count, self.emb_dim
+      parts = [hs + block_output * injection_weights[..., i : i + 1] for i, hs in enumerate(_hc_slices(hyper_input, k, e))]
+      return jnp.concatenate(parts, -1).astype(hyper_input.dtype)
     inj = jnp.expand_dims(block_output, axis=-2) * jnp.expand_dims(injection_weights, axis=-1)
     return pin_hidden_minor_layout((hyper_input + inj.reshape(*hyper_input.shape)).astype(hyper_input.dtype))
 
@@ -2019,7 +2159,13 @@ class Qwen3_8DecoderLayer(nnx.Module):
   ):
     c, emb, dt, wdt = config, int(config.emb_dim), jnp.dtype(config.dtype), jnp.dtype(config.weight_dtype)
     ckw = {"eps": float(c.normalization_layer_epsilon), "dtype": dt, "weight_dtype": wdt, "rngs": rngs}
-    hc_kw = {"emb_dim": emb, "hc_count": int(c.hc_count), "hc_lowrank": int(c.hc_lowrank), **ckw}
+    hc_kw = {
+        "emb_dim": emb,
+        "hc_count": int(c.hc_count),
+        "hc_lowrank": int(c.hc_lowrank),
+        "fused": bool(getattr(c, "hc_fused", False)),
+        **ckw,
+    }
     sharding_obj = sharding or DefaultSharding()
     cyc = int(c.inhomogeneous_layer_cycle_interval)
     self.layer_type = "linear_attention" if (layer_idx % cyc) != (cyc - 1) else "full_attention"
@@ -2422,6 +2568,7 @@ class Qwen3_8MTPBlock(nnx.Module):
         eps=eps,
         dtype=dt,
         weight_dtype=wdt,
+        fused=bool(getattr(config, "hc_fused", False)),
         rngs=rngs,
     )
 
@@ -2689,6 +2836,7 @@ class Qwen3_8Decoder(nnx.Module):
         eps=float(config.normalization_layer_epsilon),
         dtype=self.dtype,
         weight_dtype=self.weight_dtype,
+        fused=bool(getattr(config, "hc_fused", False)),
         rngs=rngs,
     )
 

@@ -2837,6 +2837,14 @@ class Qwen3_8FlashNext(BaseModel):
           " (three bfloat16 passes) or 'default' (one bfloat16 pass). The chunk-matrix inverse stays 'highest'."
       ),
   )
+  hc_fused: bool = Field(
+      False,
+      description=(
+          "Qwen3.8 hyper-connection (4-stream gated residual): compute the grouped RMSNorm, the stream mix and the"
+          " injection gate in a custom-VJP formulation that keeps the [tokens, hc_count * emb_dim] tensors 2-D and in"
+          " the compute dtype (no float32 copies of the residual are saved or re-read in the backward pass)."
+      ),
+  )
   qsa_indexer_mask: Literal["gather", "reshape"] = Field(
       "gather",
       description=(
