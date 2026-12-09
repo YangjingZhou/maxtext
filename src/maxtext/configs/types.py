@@ -2916,6 +2916,13 @@ class Qwen3_8FlashNext(BaseModel):
   )
   split_ngram_parts: int = Field(128, description="Number of embedding shards for PLE.")
   ple_seed: int = Field(1234, description="Hash seed for PLE n-gram hashing.")
+  ple_routed_lookup: bool = Field(
+      False,
+      description=(
+          "Frozen PLE table on a multi-device mesh: look rows up with an all-to-all to the shard that owns them"
+          " instead of letting the partitioner gather for the whole global batch and reduce-scatter the result."
+      ),
+  )
   ple_eos_token_id: int = Field(248044, description="EOS token ID used for PLE n-gram boundary resets (HF eos_token_id).")
 
 

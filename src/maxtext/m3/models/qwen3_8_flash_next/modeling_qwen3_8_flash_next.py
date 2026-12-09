@@ -2014,6 +2014,63 @@ def _frozen_embed_lookup(embed: nnx.Embed, ids: jax.Array) -> jax.Array:
   return _lookup(frozen_params)
 
 
+def _routed_rows_local(table: jax.Array, ids: jax.Array, axes: tuple[str, ...], num_shards: int, capacity: int) -> jax.Array:
+  """Per-shard body of `routed_frozen_lookup`: exact lookup of `ids` (any shape) in a row-sharded table.
+
+  Each id is sent to the shard owning its row with one `all_to_all`, the owner gathers the row from its local
+  block, and a second `all_to_all` sends the rows back. Every shard sends at most `capacity` ids to each owner
+  per round; rounds repeat until the fullest (shard, owner) bucket of the whole mesh is drained, so no id is ever
+  dropped (with hashed ids one round is the normal case).
+  """
+  rows_per_shard, feat = table.shape
+  flat = ids.reshape(-1).astype(jnp.int32)
+  n = flat.shape[0]
+  owner = flat // rows_per_shard
+  local_row = flat - owner * rows_per_shard
+  order = jnp.argsort(owner, stable=True)
+  s_owner, s_row = owner[order], local_row[order]
+  counts = jnp.zeros((num_shards,), jnp.int32).at[owner].add(1)
+  starts = jnp.cumsum(counts) - counts
+  pos = jnp.arange(n, dtype=jnp.int32) - starts[s_owner]
+  rounds = (jax.lax.pmax(jnp.max(counts), axes) + capacity - 1) // capacity
+
+  def _round(r, out_sorted):
+    in_round = (pos >= r * capacity) & (pos < (r + 1) * capacity)
+    slot = jnp.where(in_round, pos - r * capacity, capacity)  # out-of-round ids land in a dropped extra column
+    req = jnp.zeros((num_shards, capacity + 1), jnp.int32).at[s_owner, slot].set(s_row)[:, :capacity]
+    got = jax.lax.all_to_all(req, axes, 0, 0, tiled=False)  # [requester, capacity] rows asked of this shard
+    rows = jnp.take(table, got.reshape(-1), axis=0).reshape(num_shards, capacity, feat)
+    back = jax.lax.all_to_all(rows, axes, 0, 0, tiled=False)  # [owner, capacity, feat] answers to this shard
+    mine = back[s_owner, jnp.minimum(slot, capacity - 1)]
+    return jnp.where(in_round[:, None], mine, out_sorted)
+
+  out_sorted = jax.lax.fori_loop(0, rounds, _round, jnp.zeros((n, feat), table.dtype))
+  out = jnp.zeros_like(out_sorted).at[order].set(out_sorted)
+  return out.reshape(*ids.shape, feat)
+
+
+def routed_frozen_lookup(table: jax.Array, ids: jax.Array, batch_axes: tuple[str, ...], mesh: Any) -> jax.Array | None:
+  """Looks up batch-sharded `ids` (b, ...) in a `table` sharded by rows over the same mesh axes.
+
+  Returns `None` when the layout does not allow it (caller falls back to a plain gather). Forward only: the
+  table is frozen, so no gradient flows to it.
+  """
+  num_shards = math.prod(int(mesh.shape[a]) for a in batch_axes)
+  if num_shards <= 1 or table.shape[0] % num_shards or ids.shape[0] % num_shards:
+    return None
+  per_shard_ids = math.prod(ids.shape) // num_shards
+  capacity = max(8, -(-2 * per_shard_ids // num_shards // 8) * 8)  # 2x the mean bucket, multiple of 8
+  spec_ids = jax.sharding.PartitionSpec(batch_axes, *([None] * (ids.ndim - 1)))
+  spec_out = jax.sharding.PartitionSpec(batch_axes, *([None] * ids.ndim))
+  return jax.shard_map(
+      functools.partial(_routed_rows_local, axes=batch_axes, num_shards=num_shards, capacity=capacity),
+      mesh=mesh,
+      in_specs=(jax.sharding.PartitionSpec(batch_axes, None), spec_ids),
+      out_specs=spec_out,
+      check_vma=False,
+  )(jax.lax.stop_gradient(table), ids)
+
+
 class Qwen3_8NGramEmbedding(nnx.Module):
   """Hashed n-gram embedding table with SplitMix64 multipliers."""
 
@@ -2031,11 +2088,13 @@ class Qwen3_8NGramEmbedding(nnx.Module):
       dtype: Any = jnp.bfloat16,
       weight_dtype: Any = jnp.bfloat16,
       sharding: Sharding | None = None,
+      routed_lookup: bool = False,
       *,
       rngs: nnx.Rngs,
   ):
     super().__init__()
     self.sharding = sharding or DefaultSharding()
+    self.routed_lookup = routed_lookup
     self.ple_embed_dim = ple_embed_dim
     self.ngram_size = ngram_size
     self.heads_per_ngram = heads_per_ngram
@@ -2129,6 +2188,16 @@ class Qwen3_8NGramEmbedding(nnx.Module):
 
   def __call__(self, input_ids: jax.Array) -> jax.Array:
     ngram_ids = self.compute_ngram_ids(input_ids)
+    # Our PLE table is always frozen, so the routed lookup is always forward only.
+    if self.routed_lookup:
+      ctx = _qsa_bsa.resolve_auto_mesh_context(self.sharding, probe=input_ids)
+      batch_axes = ctx.batch_spec(input_ids.shape[0])
+      if batch_axes:
+        table = self.ngram_embedding.embedding.get_value()
+        embeds = routed_frozen_lookup(table, ngram_ids, tuple(batch_axes), ctx.shmap_mesh)
+        if embeds is not None:
+          embeds = shard_batch(embeds.astype(self.ngram_embedding.dtype or table.dtype), self.sharding)
+          return embeds.reshape(input_ids.shape[0], -1, self.ple_embed_dim)
     mesh = jax.sharding.get_abstract_mesh()
     if not mesh.empty and mesh.size > 1:
       ngram_ids = jax.lax.with_sharding_constraint(ngram_ids, jax.sharding.PartitionSpec())
@@ -2158,6 +2227,7 @@ class Qwen3_8PLELayer(nnx.Module):
       dtype: Any = jnp.bfloat16,
       weight_dtype: Any = jnp.bfloat16,
       sharding: Sharding | None = None,
+      routed_lookup: bool = False,
       *,
       rngs: nnx.Rngs,
   ):
@@ -2182,6 +2252,7 @@ class Qwen3_8PLELayer(nnx.Module):
         dtype,
         weight_dtype,
         sharding=sharding_obj,
+        routed_lookup=routed_lookup,
         rngs=rngs,
     )
 
@@ -2297,6 +2368,7 @@ def build_ple_layer(
       dtype=dt,
       weight_dtype=wdt,
       sharding=sharding,
+      routed_lookup=bool(getattr(c, "ple_routed_lookup", False)),
       rngs=rngs,
   )
 

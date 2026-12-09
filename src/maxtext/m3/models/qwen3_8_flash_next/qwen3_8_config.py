@@ -95,6 +95,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   make_ngram_vocab_size_divisible_by: int = Field(128, gt=0)
   split_ngram_parts: int = Field(128, gt=0)
   ple_seed: int = Field(1234)
+  ple_routed_lookup: bool = False
   eos_token_id: int = Field(248044, ge=0)
 
   # Multi-Token Prediction (MTP)
@@ -220,6 +221,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "make_ngram_vocab_size_divisible_by": "make_ngram_vocab_size_divisible_by",
       "split_ngram_parts": "split_ngram_parts",
       "ple_seed": "ple_seed",
+      "ple_routed_lookup": "ple_routed_lookup",
       "ple_eos_token_id": "eos_token_id",
       "mtp_num_layers": "num_nextn_predict_layers",
       "mtp_loss_scaling_factor": "mtp_loss_scaling_factor",
