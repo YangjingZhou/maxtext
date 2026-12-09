@@ -340,6 +340,13 @@ def _block_doubling_unit_lower_inverse(s_mat: jax.Array, chunk_size: int) -> jax
   return _block_doubling_unit_lower_inverse_f32(s_mat.astype(jnp.float32), chunk_size)
 
 
+_GDN_PRECISIONS = {
+    "highest": jax.lax.Precision.HIGHEST,
+    "high": jax.lax.Precision.HIGH,
+    "default": jax.lax.Precision.DEFAULT,
+}
+
+
 def jax_chunk_gated_delta_rule(
     query: jax.Array,
     key: jax.Array,
@@ -353,8 +360,13 @@ def jax_chunk_gated_delta_rule(
     chunk_inverse: str = "block_doubling",
     segment_ids: jax.Array | None = None,
     init_seg: jax.Array | None = None,
+    matmul_precision: str = "highest",
 ) -> tuple[jax.Array, jax.Array | None]:
-  """Chunked Gated DeltaNet forward pass in float32 with sequence boundaries."""
+  """Chunked Gated DeltaNet forward pass in float32 with sequence boundaries.
+
+  `matmul_precision` sets the precision of the float32 chunk matmuls (`highest`: full float32, the default;
+  `high`: three bfloat16 passes; `default`: one bfloat16 pass). The unit-lower inverse always runs at `highest`.
+  """
   if chunk_inverse not in ("solve", "block_doubling"):
     raise ValueError(f"Expected chunk_inverse in ('solve', 'block_doubling'), got {chunk_inverse!r}.")
   init_dtype = value.dtype
@@ -385,7 +397,7 @@ def jax_chunk_gated_delta_rule(
   v_beta = value.reshape(b, h, num_chunks, chunk_size, d_v) * beta_c
   g = g.reshape(b, h, num_chunks, chunk_size)
 
-  prec = jax.lax.Precision.HIGHEST
+  prec = _GDN_PRECISIONS[matmul_precision]
   boundary = (
       gdn_boundary.prepare_chunk_masks(
           segment_ids, g, chunk_size=chunk_size, initial_state=initial_state, init_seg=init_seg
@@ -574,9 +586,13 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       *,
       output_gate_activation: str,
       chunk_inverse: str = "block_doubling",
+      matmul_precision: str = "highest",
       rngs: nnx.Rngs,
   ):
     sharding_obj = sharding or DefaultSharding()
+    if matmul_precision not in _GDN_PRECISIONS:
+      raise ValueError(f"Expected matmul_precision in {tuple(_GDN_PRECISIONS)}, got {matmul_precision!r}.")
+    self.matmul_precision = matmul_precision
     if chunk_inverse not in ("solve", "block_doubling"):
       raise ValueError(f"Expected chunk_inverse in ('solve', 'block_doubling'), got {chunk_inverse!r}.")
     self.emb_dim, self.chunk_size, self.chunk_inverse = emb_dim, chunk_size, chunk_inverse
@@ -686,6 +702,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           chunk_inverse=self.chunk_inverse,
           segment_ids=segment_ids,
           init_seg=init_seg,
+          matmul_precision=self.matmul_precision,
       )
     core_normed = self.norm(core_attn_out, z).reshape(b, s, self.value_dim)
     out = checkpoint_name(self.out_proj(core_normed), "out_proj")
@@ -2020,6 +2037,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           conv_kernel_size=int(c.gdn_conv_kernel_dim),
           output_gate_activation=str(c.gdn_output_gate_activation),
           chunk_inverse=str(c.gdn_chunk_inverse),
+          matmul_precision=str(getattr(c, "gdn_matmul_precision", "highest")),
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(

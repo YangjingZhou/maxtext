@@ -2830,6 +2830,13 @@ class Qwen3_8FlashNext(BaseModel):
           " correlated keys with weak decay); 'solve' uses jax.scipy.linalg.solve_triangular as the reference path."
       ),
   )
+  gdn_matmul_precision: Literal["highest", "high", "default"] = Field(
+      "highest",
+      description=(
+          "Qwen3.8 GDN chunk-kernel matmul precision for its float32 operands: 'highest' (full float32), 'high'"
+          " (three bfloat16 passes) or 'default' (one bfloat16 pass). The chunk-matrix inverse stays 'highest'."
+      ),
+  )
   qsa_indexer_mask: Literal["gather", "reshape"] = Field(
       "gather",
       description=(
