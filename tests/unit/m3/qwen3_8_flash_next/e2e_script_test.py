@@ -185,9 +185,7 @@ class TrainScriptCommandTest(unittest.TestCase):
   def test_missing_required_variable_exits_before_training(self):
     for variable in REQUIRED_VARIABLES:
       with self.subTest(variable=variable):
-        arguments = tuple(
-            argument for argument in DEFAULT_ARGUMENTS if not argument.startswith(f"{variable}=")
-        )
+        arguments = tuple(argument for argument in DEFAULT_ARGUMENTS if not argument.startswith(f"{variable}="))
         result = run_train_script(arguments)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(f"Please set {variable}", result.stderr)
@@ -198,9 +196,7 @@ class TrainScriptCommandTest(unittest.TestCase):
         ("ICI_FSDP_PARALLELISM", "ici_fsdp_parallelism"),
         ("ICI_EXPERT_PARALLELISM", "ici_expert_parallelism"),
     ):
-      arguments = tuple(
-          argument for argument in DEFAULT_ARGUMENTS if not argument.startswith(f"{variable}=")
-      )
+      arguments = tuple(argument for argument in DEFAULT_ARGUMENTS if not argument.startswith(f"{variable}="))
       with self.subTest(variable=variable, source="missing"):
         result = run_train_script(arguments)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -227,8 +223,7 @@ class TrainScriptCommandTest(unittest.TestCase):
     for pdb, seq, tiles, rows in (("2", "2048", "8", "512"), ("1", "2048", "16", "128"), ("1", "64", "16", "4")):
       with self.subTest(pdb=pdb, seq=seq, tiles=tiles):
         result = run_train_script(
-            DEFAULT_ARGUMENTS
-            + (f"PER_DEVICE_BATCH_SIZE={pdb}", f"MAX_TARGET_LENGTH={seq}", f"NUM_VOCAB_TILING={tiles}")
+            DEFAULT_ARGUMENTS + (f"PER_DEVICE_BATCH_SIZE={pdb}", f"MAX_TARGET_LENGTH={seq}", f"NUM_VOCAB_TILING={tiles}")
         )
         # 4 rows is below the soft warning threshold: the script only reports it and still starts.
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -306,8 +301,7 @@ class OverrideModelConfigSemanticsTest(unittest.TestCase):
   def test_conflicting_cli_override_is_rejected(self):
     with self.assertRaisesRegex(
         ValueError,
-        r"Keys \['qsa_attention_kernel'\] are overridden by both model config and CLI/kwargs with"
-        " different values",
+        r"Keys \['qsa_attention_kernel'\] are overridden by both model config and CLI/kwargs with" " different values",
     ):
       self.initialize(("qsa_attention_kernel=dense",))
 

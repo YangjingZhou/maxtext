@@ -164,9 +164,11 @@ class VocabTilingGeometryTest(absltest.TestCase):
     vocabulary_tiling._LOW_ROWS_WARNED.clear()  # pylint: disable=protected-access
     threshold = vocabulary_tiling.MIN_ROWS_PER_DEVICE_PER_TILE
     shape = (16, _SEQ, _EMB)  # 1024 logical rows, split over the 4 fsdp devices
-    with nn_partitioning.axis_rules(self.cfg.logical_axis_rules), mock.patch.object(
-        vocabulary_tiling.max_logging, "warning"
-    ) as warn, mock.patch.object(vocabulary_tiling.max_logging, "log") as log:
+    with (
+        nn_partitioning.axis_rules(self.cfg.logical_axis_rules),
+        mock.patch.object(vocabulary_tiling.max_logging, "warning") as warn,
+        mock.patch.object(vocabulary_tiling.max_logging, "log") as log,
+    ):
       check = vocabulary_tiling._check_tile_geometry  # pylint: disable=protected-access
       # 128 rows per tile, 32 per device: a pathological geometry (per_device_batch_size x seq / T
       # of 128 or less when the tile axes hold every device) warns exactly once.
@@ -220,9 +222,7 @@ class VocabTilingGeometryTest(absltest.TestCase):
       loss_config, z_config = vocab_tiling_nnx_loss(
           self.model, hidden, data, self.cfg, is_train=True, z_loss_multiplier=self.cfg.z_loss_multiplier
       )
-      loss_zero, z_zero = vocab_tiling_nnx_loss(
-          self.model, hidden, data, self.cfg, is_train=True, z_loss_multiplier=0.0
-      )
+      loss_zero, z_zero = vocab_tiling_nnx_loss(self.model, hidden, data, self.cfg, is_train=True, z_loss_multiplier=0.0)
     self.assertGreater(float(z_config), 0.0)
     self.assertEqual(float(z_zero), 0.0)
     _assert_close(float(loss_config) - float(loss_zero), float(z_config), "loss(z) - loss(0)", atol=1e-3)

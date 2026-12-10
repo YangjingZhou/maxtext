@@ -294,9 +294,7 @@ class VocabTilingNNXTest(unittest.TestCase):
 
     def _tile(p, h):
       local_model = nnx.merge(graphdef, p, rest, copy=True)
-      return vocab_tiling_nnx_loss(
-          local_model, h, data, cfg, is_train=True, z_loss_multiplier=cfg.z_loss_multiplier
-      )
+      return vocab_tiling_nnx_loss(local_model, h, data, cfg, is_train=True, z_loss_multiplier=cfg.z_loss_multiplier)
 
     with nn_partitioning.axis_rules(cfg.logical_axis_rules):
       ref_total_loss, ref_total_z_loss = jax.jit(_ref)(params, hidden_states)
@@ -413,9 +411,7 @@ class VocabTilingNNXTest(unittest.TestCase):
 
     def _tile_fn(p, h):
       local_model = nnx.merge(graphdef, p, rest, copy=True)
-      return vocab_tiling_nnx_loss(
-          local_model, h, data, cfg, is_train=True, z_loss_multiplier=cfg.z_loss_multiplier
-      )
+      return vocab_tiling_nnx_loss(local_model, h, data, cfg, is_train=True, z_loss_multiplier=cfg.z_loss_multiplier)
 
     with nn_partitioning.axis_rules(cfg.logical_axis_rules):
       total_loss, total_z_loss = jax.jit(_tile_fn)(params, hidden_states)

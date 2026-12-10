@@ -485,10 +485,13 @@ def jax_recurrent_gated_delta_rule(
     keep_t, valid_t = jnp.moveaxis(keep, 2, 0), jnp.moveaxis(valid, 2, 0)
 
   def _step(state, inputs):
-    if keep_t is None:
-      q_t, k_t, v_t, beta_t, g_t = inputs
-    else:
+    # `xs` below appends `(keep_t, valid_t)` only when `keep_t` is set, so the per-step tuple has
+    # the boundary masks exactly when they are applied.
+    keep_i = valid_i = None
+    if keep_t is not None:
       q_t, k_t, v_t, beta_t, g_t, keep_i, valid_i = inputs
+    else:
+      q_t, k_t, v_t, beta_t, g_t = inputs
     state = state * jnp.expand_dims(jnp.exp(g_t), (-1, -2))
     if keep_t is not None:
       state = state * keep_i[..., None, None]
@@ -1875,6 +1878,11 @@ class Qwen3_8PLELayer(nnx.Module):
     )
 
   def _short_conv(self, hidden_states: jax.Array, segment_ids: jax.Array | None = None) -> jax.Array:
+    """Applies the causal depthwise short convolution followed by SiLU.
+
+    With `segment_ids`, taps never cross a document boundary (`gdn_boundary`); otherwise the input is
+    left-padded by `short_conv_state_len` so the output keeps the input length.
+    """
     if segment_ids is not None:
       conv_out = gdn_boundary.segmented_causal_dilated_depthwise_conv1d(
           hidden_states,
@@ -2798,12 +2806,12 @@ class Qwen3_8FlashNextModel(nnx.Module):
       )
       mtp_h, mtp_aux = mtp_out if return_aux else (mtp_out, None)
       if return_mtp_hidden_states:
+        # The tiled CE applies `lm_head` outside the model, so the dense projection is skipped.
         if return_aux:
-          aux_dict = {"layer_aux": aux_list, "mtp_aux": mtp_aux}
-        return (aux_dict, h_mixed, mtp_h) if return_aux else (mtp_h, h_mixed)
+          return {"layer_aux": aux_list, "mtp_aux": mtp_aux}, h_mixed, mtp_h
+        return mtp_h, h_mixed
       mtp_logits = shard_batch(self.lm_head(mtp_h), self.sharding)
-      if return_aux:
-        aux_dict = {"layer_aux": aux_list, "mtp_aux": mtp_aux, "mtp_logits": mtp_logits}
+      aux_dict = {"layer_aux": aux_list, "mtp_aux": mtp_aux, "mtp_logits": mtp_logits} if return_aux else None
       if return_hidden_states:
         return (aux_dict, h_mixed) if return_aux else (mtp_logits, h_mixed)
       logits = shard_batch(self.lm_head(h_mixed), self.sharding)

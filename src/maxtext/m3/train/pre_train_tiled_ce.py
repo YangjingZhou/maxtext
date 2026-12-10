@@ -44,7 +44,7 @@ class M3LossOutput(NamedTuple):
 
 
 # m3 output head is named `lm_head`; extend the official output-head filter.
-_M3_OUTPUT_HEAD_PATH_KEYS = (*vocabulary_tiling._OUTPUT_HEAD_PATH_KEYS, "lm_head")
+_M3_OUTPUT_HEAD_PATH_KEYS = (*vocabulary_tiling.OUTPUT_HEAD_PATH_KEYS, "lm_head")
 
 
 def _supports_mtp_hidden_states(model: Any) -> bool:

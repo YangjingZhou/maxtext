@@ -201,9 +201,7 @@ def m3_loss_and_aux(model, config, data, is_train=True):
         " `num_vocab_tiling > 1` (its CE reports z-loss), or set `z_loss_multiplier=0.0`."
     )
   # Added to the objective and reported; gradient-wise each path already decided what this carries.
-  z_loss = (
-      jnp.asarray(0.0, jnp.float32) if z_loss_sum is None else z_loss_sum / jnp.maximum(total_weights, 1.0)
-  )
+  z_loss = jnp.asarray(0.0, jnp.float32) if z_loss_sum is None else z_loss_sum / jnp.maximum(total_weights, 1.0)
   xent_sum = (primary_loss + z_loss) * total_weights
 
   # Manual GA expects a token-summed objective, hence the `_add_aux_loss` scaling below.

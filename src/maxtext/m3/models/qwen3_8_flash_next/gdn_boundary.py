@@ -66,7 +66,7 @@ def segmented_causal_dilated_depthwise_conv1d(
 
   A tap survives only within the same canonical document; padding is 0.
   """
-  b, s, channels = qkv.shape
+  b, s, _ = qkv.shape
   halo_len = (kernel_size - 1) * dilation
   seg_2d = jnp.broadcast_to(segment_ids, (b, s))
   seg_pos = canonicalize_segment_ids(seg_2d)
@@ -107,7 +107,7 @@ def prepare_chunk_masks(
 
   `init_seg` (or `initial_state`) continues the first document; tail padding stays negative.
   """
-  b, h, num_chunks, c = g_c.shape
+  b, _, num_chunks, c = g_c.shape
   if c != chunk_size:
     raise ValueError(f"Expected chunked g with chunk_size={chunk_size}, got {c}.")
   seg_2d = jnp.broadcast_to(segment_ids, (b, num_chunks * c))

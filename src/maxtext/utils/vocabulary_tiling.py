@@ -56,11 +56,12 @@ _LOW_ROWS_WARNED = set()
 
 # Submodule names whose params are used by logits_from_hidden_states_for_vocab_tiling:
 # the final norm, the LM-head dense, and the embedding table when logits are tied.
-# vocab_tiling_nnx_loss splits these out as the only params the loss differentiates.
-_OUTPUT_HEAD_PATH_KEYS = ("token_embedder", "shared_embedding", "decoder_norm", "logits_dense")
+# vocab_tiling_nnx_loss splits these out as the only params the loss differentiates. Public so that
+# callers whose model names its head differently (m3 uses `lm_head`) can extend the tuple.
+OUTPUT_HEAD_PATH_KEYS = ("token_embedder", "shared_embedding", "decoder_norm", "logits_dense")
 
 
-def _is_output_head_param_path(path, _value, path_keys=_OUTPUT_HEAD_PATH_KEYS):
+def _is_output_head_param_path(path, _value, path_keys=OUTPUT_HEAD_PATH_KEYS):
   """Filter for nnx.split: True when the param path belongs to the output head."""
 
   # JAX path entries differ by key type: DictKey uses .key, GetAttrKey uses .name
@@ -189,7 +190,7 @@ def vocab_tiling_nnx_loss(
     data: Dict with ``targets`` and ``targets_segmentation``.
     config: Model and training config.
     is_train: Whether the model is in training mode.
-    head_path_keys: Optional override of `_OUTPUT_HEAD_PATH_KEYS` for `nnx.split`;
+    head_path_keys: Optional override of `OUTPUT_HEAD_PATH_KEYS` for `nnx.split`;
       m3 models pass a set that also covers their `lm_head` module.
     logits_dtype: Optional dtype cast of each chunk's logits before CE; m3
       passes float32 to match `cross_entropy_loss`'s fp32 log_softmax.

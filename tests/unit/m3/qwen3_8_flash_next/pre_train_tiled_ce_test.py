@@ -155,8 +155,12 @@ class TiledCrossEntropyTest(absltest.TestCase):
     # Dense references, one per z-loss setting, shared by every test of the class.
     cls.dense = {
         z: _value_and_grads(
-            cls.graphdef, cls.params, cls.rest, _mini_config(num_vocab_tiling=1, z_loss_multiplier=z),
-            cls.mesh, cls.data,
+            cls.graphdef,
+            cls.params,
+            cls.rest,
+            _mini_config(num_vocab_tiling=1, z_loss_multiplier=z),
+            cls.mesh,
+            cls.data,
         )
         for z in (_Z, 0.0)
     }
@@ -226,12 +230,14 @@ class TiledCrossEntropyTest(absltest.TestCase):
     def dense_mtp_loss(m):
       # Without return_aux the forward hands back `(mtp_hidden_states, hidden_states)`.
       mtp_hidden, _ = m(
-          inputs, positions, data["inputs_segmentation"],
-          return_hidden_states=True, return_mtp=True, return_mtp_hidden_states=True,
+          inputs,
+          positions,
+          data["inputs_segmentation"],
+          return_hidden_states=True,
+          return_mtp=True,
+          return_mtp_hidden_states=True,
       )
-      return modeling_qwen3_8_flash_next.cross_entropy_loss(
-          m.lm_head(mtp_hidden[:, :-1]), targets[:, 1:]
-      )
+      return modeling_qwen3_8_flash_next.cross_entropy_loss(m.lm_head(mtp_hidden[:, :-1]), targets[:, 1:])
 
     # `aux["mtp_loss"]` is the reported value: `calculate_mtp_loss` scales it by mtp_loss_scaling_factor.
     reference = float(jax.jit(dense_mtp_loss)(model)) * self.config.mtp_loss_scaling_factor
@@ -264,6 +270,7 @@ class TiledCrossEntropyTest(absltest.TestCase):
 
   def test_seq_len_one_gives_zero_mtp_loss(self):
     """AC-B3: with `seq <= 1` there is no t+1 target, so MTP contributes 0 on both paths (single device)."""
+
     # A one-device mesh over the config's axes keeps the model sharding annotations valid.
     def one_device_mesh(config):
       devices = np.array([jax.devices()[0]], dtype=object).reshape((1,) * len(config.mesh_axes))
@@ -349,6 +356,7 @@ class ZLossContractTest(absltest.TestCase):
 
   def test_dense_z_loss_is_differentiated_exactly_once(self):
     """The dense objective's gradient equals the z-free gradient plus the analytic z term's gradient."""
+
     def z_term(p):
       model = nnx.merge(self.graphdef, p, self.rest)
       logits = model(self.data["inputs"], self.data["inputs_position"], self.data["inputs_segmentation"])[0]
@@ -359,14 +367,16 @@ class ZLossContractTest(absltest.TestCase):
     def loss(config):
       def fn(p):
         return pre_train_bridge.m3_loss_and_aux(nnx.merge(self.graphdef, p, self.rest), config, self.data)[0]
+
       return fn
 
     with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(self.config.logical_axis_rules):
       grads_z = jax.jit(jax.grad(loss(_mini_config(z_loss_multiplier=_Z))))(self.params)
       grads_0 = jax.jit(jax.grad(loss(_mini_config(z_loss_multiplier=0.0))))(self.params)
       grads_z_term = jax.jit(jax.grad(z_term))(self.params)
-      _, aux = jax.jit(lambda p: pre_train_bridge.m3_loss_and_aux(
-          nnx.merge(self.graphdef, p, self.rest), self.config, self.data))(self.params)
+      _, aux = jax.jit(
+          lambda p: pre_train_bridge.m3_loss_and_aux(nnx.merge(self.graphdef, p, self.rest), self.config, self.data)
+      )(self.params)
     self.assertGreater(float(aux["z_loss"]), 0.0)
     _assert_close(aux["z_loss"], jax.jit(z_term)(self.params), "reported z_loss vs analytic term", rtol=1e-5, atol=1e-7)
     for path, leaf in jax.tree_util.tree_flatten_with_path(grads_z)[0]:
@@ -380,9 +390,7 @@ class ZLossContractTest(absltest.TestCase):
     model = _HiddenStatesModel(nnx.merge(self.graphdef, self.params, self.rest))
     # `tiled_ce_no_logits_family` is a real module: patching `sys.modules` to fake one would drop modules
     # imported during the test and re-run their import-time registrations later.
-    with mock.patch.dict(
-        m3_models.MODEL_REGISTRY, {self.config.model_name: tiled_ce_no_logits_family.create_model}
-    ):
+    with mock.patch.dict(m3_models.MODEL_REGISTRY, {self.config.model_name: tiled_ce_no_logits_family.create_model}):
       with self.assertRaisesRegex(ValueError, "z_loss_multiplier=0.0001 .* produced no z-loss.*num_vocab_tiling > 1"):
         pre_train_bridge.m3_loss_and_aux(model, self.config, self.data, is_train=True)
 
@@ -439,9 +447,7 @@ class StrictForwardFamilyTest(absltest.TestCase):
         family, _mini_config(num_vocab_tiling=1, mtp_num_layers=0), _data(), is_train=True
     )
     _assert_close(tiled_loss, dense_loss, "tiled vs dense loss of a family without MTP")
-    _assert_close(
-        tiled_aux["xent_sum"], dense_aux["xent_sum"], "tiled vs dense xent_sum of a family without MTP"
-    )
+    _assert_close(tiled_aux["xent_sum"], dense_aux["xent_sum"], "tiled vs dense xent_sum of a family without MTP")
     # A config that asks for MTP changes nothing for a family without an MTP block.
     with_mtp_config = pre_train_bridge.m3_loss_and_aux(family, _mini_config(num_vocab_tiling=2), _data())[0]
     _assert_close(with_mtp_config, tiled_loss, "a config asking for MTP, on a family without an MTP block")
