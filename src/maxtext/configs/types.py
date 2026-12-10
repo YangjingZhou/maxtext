@@ -2847,7 +2847,18 @@ class Qwen3_8FlashNext(BaseModel):
   )
   gdn_kernel: Literal["jax", "tokamax_gdn"] = Field(
       "jax",
-      description="Qwen3.8 GDN chunk recurrence implementation: 'jax' (pure-JAX lax.scan over chunks).",
+      description=(
+          "Qwen3.8 GDN chunk recurrence implementation: 'jax' (pure-JAX lax.scan over chunks) or"
+          " 'tokamax_gdn' (vendored Tokamax gated_delta_net Mosaic forward+backward: native GQA, packed segment ids"
+          " with inner padding, see kernels/attention/third_party_gdn; bfloat16 inputs unless"
+          " gdn_matmul_precision='highest')."
+          " Non-'jax' kernels cover training/prefill without initial or final recurrent state and fall back to"
+          " 'jax' otherwise."
+      ),
+  )
+  gdn_tokamax_two_pass_bf16: bool = Field(
+      False,
+      description="gdn_kernel='tokamax_gdn': Newton-Schulz refined bfloat16 triangular inverse with float32 residuals.",
   )
   qsa_indexer_mask: Literal["gather", "reshape"] = Field(
       "gather",

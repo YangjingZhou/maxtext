@@ -31,25 +31,35 @@ TOKAMAX_GDN_UNPACKED_CHUNK_SIZES = (16, 32, 64, 128, 256, 512)
 TOKAMAX_GDN_PACKED_OR_SEQ_CP_CHUNK_SIZES = (16, 32, 64, 128)
 TOKAMAX_GDN_RESIDUAL_CHECKPOINT_NAME = "gdn_chunk_states"
 TOKAMAX_GDN_CP_RESIDUAL_CHECKPOINT_NAME = "gdn_cp_s_in"
+_VENDORED = "maxtext.kernels.attention.third_party_gdn.tokamax._src"
 
 
 def _tokamax_gdn_op() -> Callable[..., tuple[Array, Array | None]]:
-  """Returns `tokamax.ops.gated_delta_net`, or raises a clear `ImportError`."""
-  try:
-    from tokamax import ops as tokamax_ops  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+  """Returns the vendored Tokamax `gated_delta_net` (`third_party_gdn`, tokamax 0.0.19.dev20261210)."""
+  from maxtext.kernels.attention.third_party_gdn.tokamax._src.ops.kda import api as gdn_api  # pylint: disable=import-outside-toplevel,g-import-not-at-top
 
-    return tokamax_ops.gated_delta_net
-  except (ImportError, AttributeError) as e:
-    raise ImportError("use_tokamax_gdn=True requires a tokamax build providing `tokamax.ops.gated_delta_net`.") from e
+  return gdn_api.gated_delta_net
+
+
+def enable_cross_compile() -> None:
+  """Skips the vendored kernels' "running on a TPU" device check and keeps Mosaic lowering on a CPU host.
+
+  Set globally (not as a context) because the custom-VJP backward is traced outside the forward call.
+  """
+  from absl import flags as absl_flags  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+  from maxtext.kernels.attention.third_party_gdn.tokamax._src import config as gdn_config  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+
+  if not gdn_config.cross_compile.value:
+    absl_flags.FLAGS.vgdn_tokamax_cross_compile = True
 
 
 def _tokamax_tpu_gdn_op(*, chunk_size: int, two_pass_bf16: bool) -> Callable[..., tuple[Array, Array | None]]:
   """Returns a configured `tokamax.ops.tpu.GatedDeltaNet` op, or raises a clear `ImportError`."""
   try:
-    from tokamax.ops import tpu as tokamax_tpu  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+    from maxtext.kernels.attention.third_party_gdn.tokamax._src.ops.kda import pallas_mosaic_tpu as gdn_tpu  # pylint: disable=import-outside-toplevel,g-import-not-at-top
 
-    cfg = tokamax_tpu.GatedDeltaNetConfig(chunk_size=chunk_size, two_pass_bf16=two_pass_bf16)
-    return tokamax_tpu.GatedDeltaNet(config=cfg)
+    cfg = gdn_tpu.Config(chunk_size=chunk_size, two_pass_bf16=two_pass_bf16)
+    return gdn_tpu.PallasMosaicTpuGatedDeltaNet(config=cfg)
   except (ImportError, AttributeError, TypeError) as e:
     raise ImportError(
         "gdn_two_pass_bf16=True requires a tokamax build providing "
@@ -59,7 +69,7 @@ def _tokamax_tpu_gdn_op(*, chunk_size: int, two_pass_bf16: bool) -> Callable[...
 
 def _tokamax_cp_metadata_cls() -> type[Any]:
   """Returns Tokamax KDA `ContextParallelMetadata`, or raises a clear `ImportError`."""
-  for module_path in ("tokamax._src.ops.kda", "tokamax._src.ops.kda.cp_utils"):
+  for module_path in (f"{_VENDORED}.ops.kda", f"{_VENDORED}.ops.kda.cp_utils"):
     try:
       mod = importlib.import_module(module_path)
       return mod.ContextParallelMetadata
@@ -75,16 +85,13 @@ def _resolve_implementation(
     query: Array,
     implementation: str | Sequence[str] | None,
 ) -> Any:
-  """Resolves the Tokamax GDN implementation strictly without TPU->XLA fallback."""
+  """Resolves the Tokamax GDN implementation strictly without TPU->XLA fallback (CPU->TPU AOT lowers Mosaic)."""
   if implementation is not None:
     return implementation
   host_backend = jax.default_backend()
   if pltpu.is_tpu_device():
     if host_backend != "tpu":
-      raise NotImplementedError(
-          "use_tokamax_gdn=True does not yet support offline CPU->TPU cross-compilation; "
-          "run on TPU or set use_tokamax_gdn=False."
-      )
+      enable_cross_compile()
     return "mosaic"
   backend = host_backend
   if not isinstance(query, jax.core.Tracer) and hasattr(query, "devices"):
@@ -102,10 +109,7 @@ def _resolve_implementation(
       backend = abstract_device.platform
   if backend == "tpu":
     if host_backend != "tpu":
-      raise NotImplementedError(
-          "use_tokamax_gdn=True does not yet support offline CPU->TPU cross-compilation; "
-          "run on TPU or set use_tokamax_gdn=False."
-      )
+      enable_cross_compile()
     return "mosaic"
   if backend == "cpu":
     return "xla"
