@@ -1125,8 +1125,20 @@ class Qwen3_8QSAIndexer(nnx.Module):
 
     k_top = min(self.block_topk, num_blocks)
     top_vals, top_indices = jax.lax.top_k(jnp.where(valid_q_block, scores, -1e9), k_top)
-    # Shard-local doc_start slice when queries are sequence-sharded along axis 1.
-    doc_local_idx = (jnp.take_along_axis(group_starts[:, None, :], top_indices, axis=2) - doc_start[:, :, None]) // c
+    if not return_token_mask:
+      # Blocks of one document are consecutive in `group_starts` and start at doc_start + c * j, so for every
+      # selected (same-document) block m, (group_starts[m] - doc_start) // c == m - (#block starts before
+      # doc_start). One [B, S] lookup replaces the [B, S, topk] element gather (identical integers).
+      if unpacked and s >= c:
+        doc_local_idx = top_indices
+      else:
+        starts_i32 = is_block_start.astype(jnp.int32)
+        starts_before = jnp.cumsum(starts_i32, axis=1) - starts_i32
+        first_blk = jnp.take_along_axis(starts_before, doc_start.astype(jnp.int32), axis=1)
+        doc_local_idx = top_indices - first_blk[:, :, None]
+    else:
+      # Shard-local doc_start slice when queries are sequence-sharded along axis 1.
+      doc_local_idx = (jnp.take_along_axis(group_starts[:, None, :], top_indices, axis=2) - doc_start[:, :, None]) // c
     selected_block_indices = jnp.where(top_vals > -1e8, doc_local_idx, -1).astype(jnp.int32)
     if self.block_topk > k_top:
       selected_block_indices = jnp.pad(
