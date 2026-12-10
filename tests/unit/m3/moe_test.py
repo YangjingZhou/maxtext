@@ -21,6 +21,7 @@ import os
 import re
 from types import SimpleNamespace
 import contextlib
+from io import StringIO
 from unittest import mock
 
 from absl.testing import absltest
@@ -3552,6 +3553,11 @@ def _jaxpr_scan_lengths(jaxpr) -> list[int]:
   return [eq.params["length"] for eq in _jaxpr_eqs(jaxpr) if eq.primitive.name == "scan"]
 
 
+def _jaxpr_count_primitive(jaxpr, name: str) -> int:
+  """Counts equations of primitive `name` in `jaxpr`, including nested ones."""
+  return sum(1 for eq in _jaxpr_eqs(jaxpr) if eq.primitive.name == name)
+
+
 class MoEOverflowRoundsStructureTest(parameterized.TestCase):
   """Verifies the EP overflow rounds: unrolled leading conditionals, then the fixed-length fallback `lax.scan`."""
 
@@ -3655,6 +3661,79 @@ class MoEOverflowRoundsStructureTest(parameterized.TestCase):
     grad_scan_lengths = _jaxpr_scan_lengths(grad_jaxpr)
     self.assertEqual(bool(grad_scan_lengths), bool(expected_scan_lengths))
     self.assertEqual(set(grad_scan_lengths), set(expected_scan_lengths))
+
+  def _debug_overflow_run(self, enabled):
+    """Traces and runs the full-skew loss + gradient (dbf=1.0) with `MAXTEXT_MOE_DEBUG_OVERFLOW` on or off."""
+    x, weights, wi_0, wi_1, wo, target = self._inputs()
+    w_gu = jnp.concatenate([wi_0, wi_1], axis=-1)
+
+    def _loss(x_in, w_in, w_gu_in, w_out):
+      y = m3_moe.routed_experts_fused(x_in, w_in, self.FULL_SKEW_IDX, w_gu_in, w_out, executor=self._executor(1.0))
+      return jnp.sum((y - target) ** 2)
+
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=jax.devices()[:4])
+    env = {"MAXTEXT_MOE_DEBUG_OVERFLOW": "1"} if enabled else {}
+    with jax.set_mesh(mesh), mock.patch.dict(os.environ, env, clear=False):
+      if not enabled:
+        os.environ.pop("MAXTEXT_MOE_DEBUG_OVERFLOW", None)
+      # jax reuses the first trace of a function with these shapes, whatever the environment held when it was built.
+      jax.clear_caches()
+      forward_jaxpr = jax.make_jaxpr(_loss)(x, weights, w_gu, wo)
+      grad_jaxpr = jax.make_jaxpr(jax.value_and_grad(_loss))(x, weights, w_gu, wo)
+      printed = StringIO()
+      with contextlib.redirect_stdout(printed):
+        loss, grads = jax.jit(jax.value_and_grad(_loss))(x, weights, w_gu, wo)
+        jax.block_until_ready(grads)
+    debug_prints = tuple(_jaxpr_count_primitive(jaxpr, "debug_print") for jaxpr in (forward_jaxpr, grad_jaxpr))
+    lines = [line for line in printed.getvalue().splitlines() if "[moe-overflow]" in line]
+    return debug_prints, lines, np.asarray(loss), [np.asarray(g) for g in grads]
+
+  def test_debug_overflow_print_is_opt_in_and_leaves_values_unchanged(self):
+    """The variable adds `debug_print` equations and printed lines only when set; loss and gradients are identical."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 JAX devices.")
+    off_prints, off_lines, off_loss, off_grads = self._debug_overflow_run(enabled=False)
+    on_prints, on_lines, on_loss, on_grads = self._debug_overflow_run(enabled=True)
+
+    self.assertEqual(off_prints, (0, 0))
+    self.assertEqual(off_lines, [])
+    # One print site for the first dispatch and one per overflow round, unrolled or inside the scan.
+    self.assertEqual(on_prints[0], 1 + 3)
+    self.assertGreater(on_prints[1], on_prints[0])
+    self.assertNotEmpty(on_lines)
+    # The first dispatch (64 rows for a 16-row buffer) sits outside the checkpointed rounds: one line per device.
+    first_dispatch_re = re.compile(
+        r"^\[moe-overflow\] ep_size=4 buf_len=16 incoming_max=64 incoming_mean=16(\.0)? "
+        r"slots_in=16 leftover=(0|16) overflow=True$"
+    )
+    self.assertEqual(sum(bool(first_dispatch_re.match(line)) for line in on_lines), len(jax.devices()))
+    # The backward pass recomputes the checkpointed overflow rounds, which prints again for linearization inputs.
+    self.assertGreater(len(on_lines), len(jax.devices()))
+    np.testing.assert_array_equal(on_loss, off_loss)
+    for g_on, g_off in zip(on_grads, off_grads):
+      np.testing.assert_array_equal(g_on, g_off)
+
+  # dbf=1.0: the 4.0x skew needs the first dispatch + 3 overflow rounds. dbf=0.0: unbounded buffer, never clamps.
+  @parameterized.named_parameters(("bounded_four_rounds", 1.0, 4), ("unbounded", 0.0, 0))
+  def test_debug_overflow_print_is_one_line_per_executed_round(self, dbf, expected_rounds):
+    """A forward-only run prints exactly one line per executed round and device, so the round count can be read off."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 JAX devices.")
+    x, weights, wi_0, wi_1, wo, _ = self._inputs()
+    w_gu = jnp.concatenate([wi_0, wi_1], axis=-1)
+    executor = self._executor(dbf)
+
+    def _forward(x_in, w_in, w_gu_in, w_out):
+      return m3_moe.routed_experts_fused(x_in, w_in, self.FULL_SKEW_IDX, w_gu_in, w_out, executor=executor)
+
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=jax.devices()[:4])
+    with jax.set_mesh(mesh), mock.patch.dict(os.environ, {"MAXTEXT_MOE_DEBUG_OVERFLOW": "1"}, clear=False):
+      jax.clear_caches()
+      printed = StringIO()
+      with contextlib.redirect_stdout(printed):
+        jax.jit(_forward)(x, weights, w_gu, wo).block_until_ready()
+    lines = [line for line in printed.getvalue().splitlines() if "[moe-overflow]" in line]
+    self.assertEqual(len(lines), expected_rounds * len(jax.devices()))
 
 
 if __name__ == "__main__":

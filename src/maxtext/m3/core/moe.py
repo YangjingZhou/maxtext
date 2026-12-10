@@ -36,6 +36,7 @@ import contextlib
 import dataclasses
 import functools
 import math
+import os
 from typing import Any, Literal
 
 # pylint: disable=too-many-positional-arguments
@@ -58,6 +59,10 @@ _TOKAMAX_KN_ALIGN = 128
 # fixed-length fallback `lax.scan`. The scan cannot exit early (`lax.while_loop` has no VJP), so every iteration is
 # executed even when idle, and each one threads the `f32[num_tokens * top_k, d_model]` accumulator through the carry.
 _OVERFLOW_UNROLLED_ROUNDS = 2
+# Opt-in `jax.debug.print` of the per-round EP dispatch load, one line per executed round and device. Read on the host
+# while tracing, so an unset variable leaves the traced program unchanged; it has to be set before the process first
+# traces the MoE, because later traces with the same shapes reuse the first one.
+_MOE_DEBUG_OVERFLOW_ENV = "MAXTEXT_MOE_DEBUG_OVERFLOW"
 
 
 def _align_up(value: int, multiple: int) -> int:
@@ -1559,6 +1564,7 @@ def _sharded_grouped(
     # Multi-device Expert Parallelism (EP > 1) via ragged_all_to_all.
     ep_axis = ep_axes[0]
     ep_id = jax.lax.axis_index(ep_axis)
+    debug_overflow = bool(os.environ.get(_MOE_DEBUG_OVERFLOW_ENV))
 
     def _ep_dispatch_round(
         s_rows: jax.Array,
@@ -1593,6 +1599,19 @@ def _sharded_grouped(
         round_valid = keep_pre[jnp.argsort(pre_order)]
         leftover_valid = r_valid & ~round_valid
         any_overflow = jnp.any(cum_end[:, -1] > buf_len)
+        if debug_overflow:
+          # Runs once per executed round on each device (again when a checkpointed round is recomputed in backward).
+          jax.debug.print(
+              "[moe-overflow] ep_size={} buf_len={} incoming_max={} incoming_mean={} slots_in={} leftover={} overflow={}",
+              ep_size,
+              buf_len,
+              jnp.max(cum_end[:, -1]),
+              jnp.mean(cum_end[:, -1]),
+              jnp.sum(r_valid),
+              jnp.sum(leftover_valid),
+              any_overflow,
+              ordered=False,
+          )
       else:
         round_exp_counts = all_exp_counts
         round_valid = r_valid
