@@ -28,7 +28,6 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 from flax import nnx
-from flax.nnx import variablelib
 import jax
 import jax.numpy as jnp
 from maxtext.checkpoint_conversion.utils import hf_model_configs  # pylint: disable=no-name-in-module
@@ -36,6 +35,7 @@ from maxtext.checkpoint_conversion.utils import hf_shape  # pylint: disable=no-n
 from maxtext.checkpoint_conversion.utils import param_mapping  # pylint: disable=no-name-in-module
 from maxtext.checkpoint_conversion.utils import tensor_handling  # pylint: disable=no-name-in-module
 from maxtext.checkpoint_conversion.utils import utils as conversion_utils  # pylint: disable=no-name-in-module
+from maxtext.common.common_types import variable_collection_name
 from maxtext.configs import pyconfig  # pylint: disable=no-name-in-module
 from maxtext.m3 import models as m3_models  # pylint: disable=no-name-in-module
 from maxtext.utils import globals as maxtext_globals  # pylint: disable=no-name-in-module
@@ -92,7 +92,7 @@ def _model_param_shapes(config) -> dict[str, tuple[int, ...]]:
   for path, variable in nnx.to_flat_state(nnx.state(model)):
     if isinstance(variable, nnx.RngState):
       continue
-    collection = variablelib.variable_name_from_type(type(variable), allow_register=True)
+    collection = variable_collection_name(type(variable))
     key = "-".join([collection, *conversion_utils.param_key_parts_from_path(path)])
     shapes[key] = tuple(variable.get_value().shape)
   _PARAM_SHAPES_CACHE[cache_key] = shapes

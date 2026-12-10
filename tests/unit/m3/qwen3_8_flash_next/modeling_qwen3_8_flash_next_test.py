@@ -2805,12 +2805,9 @@ class Qwen3_8BackboneTest(absltest.TestCase):
     s2 = cmask.at[:, 4:].set(2)
     np.testing.assert_allclose(fwd(mu, toks, None, s2), fwd(ms, toks, None, s2), atol=5e-5, rtol=1e-5)
 
-    logits_hs, pre_mixer = _jit_forward(return_hidden_states=True)(mu, toks, pos, cmask)
-    self.assertEqual(pre_mixer.shape, (1, 8, int(cu.hc_count) * int(cu.emb_dim)))
-    np.testing.assert_allclose(
-        mu.lm_head(mu.decoder.hyper_connection_mixer.mix_input(pre_mixer)), logits_hs, atol=1e-5, rtol=1e-5
-    )
-    np.testing.assert_allclose(logits_hs, lu, atol=1e-5, rtol=1e-5)
+    h = _jit_forward(return_hidden_states=True)(mu, toks, pos, cmask)
+    self.assertEqual(h.shape, (1, 8, int(cu.emb_dim)))
+    np.testing.assert_allclose(mu.lm_head(h), lu, atol=1e-5, rtol=1e-5)
 
   def test_scanned_vs_unscanned_bfloat16_parity(self):
     """Verifies scanned vs unscanned parity under bfloat16."""
@@ -3454,8 +3451,10 @@ class Qwen3_8MTPLossTest(absltest.TestCase):
       modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(_create_mini_config(mtp_num_layers=2), rngs=nnx.Rngs(params=0))
     model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(_create_mini_config(), rngs=nnx.Rngs(params=0))
     toks = jnp.array([[1, 2, 3, 4]], dtype=jnp.int32)
-    with self.assertRaises(ValueError):
-      model(toks, return_mtp=True, return_hidden_states=True)
+    cfg = _create_mini_config()
+    mtp_logits, h = model(toks, return_mtp=True, return_hidden_states=True)
+    self.assertEqual(h.shape, (1, 4, int(cfg.emb_dim)))
+    self.assertEqual(mtp_logits.shape[-1], int(cfg.vocab_size))
 
     block = modeling_qwen3_8_flash_next.Qwen3_8MTPBlock(_create_mini_config(), rngs=nnx.Rngs(params=0))
     with self.assertRaises(ValueError):

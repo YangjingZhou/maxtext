@@ -78,7 +78,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   # Runtime kernel selection (numerics/performance only; no effect on parameters or checkpoints), not architecture.
   # TODO(m3): move to a TrainingConfig kernel section once one exists.
   qsa_indexer_mask: Literal["gather", "reshape"] = Field("gather")
-  qsa_attention_kernel: Literal["dense", "flash"] = Field("dense")
+  qsa_attention_kernel: Literal["dense", "flash"] = Field("flash")
 
   # Per-Layer Embedding (PLE)
   use_ple_layer: bool = True

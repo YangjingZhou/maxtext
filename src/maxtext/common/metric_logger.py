@@ -51,8 +51,9 @@ _METRICS_TO_MANAGED = {
     "perf/step_time_seconds": "step_time",
     "perf/per_device_tokens_per_sec": "throughput",
     "perf/per_device_tflops_per_sec": "tflops",
+    "perf/mfu": "mfu",
     # There are no mappings to the following metrics yet:
-    # "latency", "mfu"
+    # "latency"
 }
 
 
@@ -154,6 +155,9 @@ class MetadataKey(enum.Enum):
 
 
 _UNSET = object()
+
+# Null peak convention suppresses `perf/mfu` until hardware peak is decided.
+MFU_PEAK_TFLOPS_PER_DEVICE = None
 
 
 class MetricLogger:
@@ -652,6 +656,11 @@ class MetricLogger:
       metrics["scalar"].update(
           {"perf/per_device_tokens_per_sec": (self.metadata[MetadataKey.PER_DEVICE_TOKENS] / step_time)}
       )
+      # Observation only; no gradient path.
+      peak_tflops = getattr(self.config, "mfu_peak_tflops_per_device", MFU_PEAK_TFLOPS_PER_DEVICE)
+      if peak_tflops is not None and float(peak_tflops) > 0.0:
+        per_device_tflops_per_sec = self.metadata[MetadataKey.PER_DEVICE_TFLOPS] / step_time
+        metrics["scalar"].update({"perf/mfu": per_device_tflops_per_sec / float(peak_tflops)})
     if self.performance_metric_queue:
       self.performance_metric_queue.put(step_time)
 

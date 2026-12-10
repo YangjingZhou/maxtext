@@ -33,6 +33,7 @@ class _Config:
 
   micro_batch_size_to_train_on: int = 2
   micro_batch_size_to_eval_on: int = 2
+  use_m3_model: bool = False
   vocab_size: int = 8
   z_loss_multiplier: float = 0.0
   enable_dropout: bool = False

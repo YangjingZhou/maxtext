@@ -81,6 +81,7 @@ from maxtext.common.gcloud_stub import vertex_tensorboard_modules
 from maxtext.common import metric_logger
 from maxtext.common.metric_logger import record_activation_metrics
 from maxtext.experimental.lineage import lineage_adapter
+from maxtext.m3.train import pre_train_bridge as m3_pretrain_bridge
 from maxtext.utils import exceptions
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_logging
@@ -199,6 +200,8 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       data[k] = v[: config.micro_batch_size_to_eval_on, :]
   if lineage_adapter.is_native(config):
     return lineage_adapter.loss_and_aux(model, config, data, is_train=is_train)
+  if m3_pretrain_bridge.is_m3_pretrain(config):
+    return m3_pretrain_bridge.m3_loss_and_aux(model, config, data, is_train=is_train)
   # Only forward the kwarg when router replay is actually in use, so models
   # and adapters whose __call__ predates the feature keep working.
   forced_routing_kwargs = (
@@ -282,7 +285,9 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
   elif config.num_vocab_tiling > 1:
     hidden_state_key = ("decoder", "hidden_states")
     hidden_states = maxtext_utils.get_nested_value(intermediate_outputs, hidden_state_key)[0]
-    xent_sum, total_z_loss = vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train)
+    xent_sum, total_z_loss = vocab_tiling_nnx_loss(
+        model, hidden_states, data, config, is_train, z_loss_multiplier=config.z_loss_multiplier
+    )
   else:
     if is_block_diffusion:
       logits = block_diffusion_target_alignment.align_logits_to_targets(
@@ -810,7 +815,10 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   total_weights = aux["total_weights"]
   moe_lb_loss = aux["moe_lb_loss"]
   has_moe_overflow = aux.get("has_moe_overflow")
+  # m3 marks its absent indexer KL with `None`.
   indexer_loss = aux.get("indexer_loss", 0.0)
+  if indexer_loss is None:
+    indexer_loss = 0.0
   z_loss = aux.get("z_loss", 0.0)
   moe_bias_updates = aux.get("moe_bias_updates")
   mtp_moe_bias_updates = aux.get("mtp_moe_bias_updates")
@@ -1021,7 +1029,10 @@ def eval_step(model, config, state, data, dropout_rng=None):
   z_loss = aux.get("z_loss", 0.0)
   total_weights = aux["total_weights"]
   moe_lb_loss = aux["moe_lb_loss"]
+  # m3 marks its absent indexer KL with `None`.
   indexer_loss = aux.get("indexer_loss", 0.0)
+  if indexer_loss is None:
+    indexer_loss = 0.0
   mtp_loss = aux.get("mtp_loss", 0.0)
   eval_total_loss = xent_sum
   metrics = {

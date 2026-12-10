@@ -44,6 +44,7 @@ from jax import checkpoint_policies as cp
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 import numpy as np
+from maxtext.common.common_types import UntrainableParam
 from maxtext.kernels.tokamax_splash_attention import splash_attention_kernel as tokamax_splash_kernel
 from maxtext.kernels.tokamax_splash_attention import splash_attention_mask as tokamax_splash_mask
 from maxtext.m3.core import kernels as m3_kernels
@@ -51,6 +52,7 @@ from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import remat as m3_core_remat
 from maxtext.m3.core.sharding import DefaultSharding, Sharding, param_metadata
 from maxtext.m3.models.qwen3_8_flash_next import block_sparse_attention as _qsa_bsa
+from maxtext.m3.models.qwen3_8_flash_next import gdn_boundary
 from maxtext.m3.models.qwen3_8_flash_next.block_sparse_attention import (
     compute_qsa_doc_start as _compute_qsa_doc_start,
     get_batch_mesh_axes,
@@ -330,8 +332,10 @@ def jax_chunk_gated_delta_rule(
     output_final_state: bool = False,
     use_qk_l2norm_in_kernel: bool = True,
     chunk_inverse: str = "block_doubling",
+    segment_ids: jax.Array | None = None,
+    init_seg: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
-  """Chunked Gated DeltaNet forward pass in float32."""
+  """Chunked Gated DeltaNet forward pass in float32 with sequence boundaries."""
   if chunk_inverse not in ("solve", "block_doubling"):
     raise ValueError(f"Expected chunk_inverse in ('solve', 'block_doubling'), got {chunk_inverse!r}.")
   init_dtype = value.dtype
@@ -351,6 +355,8 @@ def jax_chunk_gated_delta_rule(
   if pad_size > 0:
     query, key, value = (jnp.pad(x, ((0, 0), (0, 0), (0, pad_size), (0, 0))) for x in (query, key, value))
     beta, g = (jnp.pad(x, ((0, 0), (0, 0), (0, pad_size))) for x in (beta, g))
+    if segment_ids is not None:
+      segment_ids = jnp.pad(segment_ids, ((0, 0), (0, pad_size)))
 
   total_s = s + pad_size
   num_chunks = total_s // chunk_size
@@ -361,8 +367,30 @@ def jax_chunk_gated_delta_rule(
   g = g.reshape(b, h, num_chunks, chunk_size)
 
   prec = jax.lax.Precision.HIGHEST
-  g_cumsum = jnp.cumsum(g, axis=-1)
-  decay_mask = jnp.tril(jnp.exp(jnp.tril(jnp.expand_dims(g_cumsum, -1) - jnp.expand_dims(g_cumsum, -2))))
+  boundary = (
+      gdn_boundary.prepare_chunk_masks(
+          segment_ids, g, chunk_size=chunk_size, initial_state=initial_state, init_seg=init_seg
+      )
+      if segment_ids is not None
+      else None
+  )
+  if boundary is None:
+    g_cumsum = jnp.cumsum(g, axis=-1)
+    decay_mask = jnp.tril(jnp.exp(jnp.tril(jnp.expand_dims(g_cumsum, -1) - jnp.expand_dims(g_cumsum, -2))))
+    m_in = m_out = m_keep = valid_c = None
+  else:
+    g_cumsum, decay_mask, m_in, m_out, m_keep, valid_c = (
+        boundary.g_cumsum,
+        boundary.decay_mask,
+        boundary.m_in,
+        boundary.m_out,
+        boundary.m_keep,
+        boundary.valid_c,
+    )
+    query = jnp.where(valid_c[..., None], query, 0.0)
+    key = jnp.where(valid_c[..., None], key, 0.0)
+    beta_c = jnp.where(valid_c[..., None], beta_c, 0.0)
+    v_beta = v_beta * jnp.where(valid_c[..., None], 1.0, 0.0)
   kk = jnp.matmul(key, jnp.swapaxes(key, -1, -2), precision=prec)
   strict_decay = jnp.tril(decay_mask, k=-1)
   if rep == 1:
@@ -372,7 +400,10 @@ def jax_chunk_gated_delta_rule(
     beta_grp = beta_c.reshape(b, h_k, rep, num_chunks, chunk_size, 1)
     k_beta = (key[:, :, None, :, :, :] * beta_grp).reshape(b, h, num_chunks, chunk_size, d_k)
     s_mat = (kk[:, :, None, :, :, :] * beta_grp).reshape(b, h, num_chunks, chunk_size, chunk_size) * strict_decay
-  rhs = jnp.concatenate([v_beta, k_beta * jnp.expand_dims(jnp.exp(g_cumsum), -1)], axis=-1)
+  if boundary is not None:
+    k_beta = k_beta * jnp.where(valid_c[..., None], 1.0, 0.0)
+  g_fwd_factor = jnp.exp(g_cumsum) if m_in is None else jnp.exp(g_cumsum) * m_in
+  rhs = jnp.concatenate([v_beta, k_beta * jnp.expand_dims(g_fwd_factor, -1)], axis=-1)
   if chunk_inverse == "block_doubling":
     solved = jnp.matmul(_block_doubling_unit_lower_inverse(s_mat, chunk_size), rhs, precision=prec)
   else:
@@ -383,7 +414,11 @@ def jax_chunk_gated_delta_rule(
   init_state = _init_state((b, h, d_k, d_v), initial_state)
 
   def _chunk_step(carry, xs):
-    q_in, k_in, v_i, k_cd_i, dm_i, g_i = xs
+    if boundary is None:
+      q_in, k_in, v_i, k_cd_i, dm_i, g_i = xs
+      m_in_i = m_out_i = m_keep_i = valid_i = None
+    else:
+      q_in, k_in, v_i, k_cd_i, dm_i, g_i, m_in_i, m_out_i, m_keep_i, valid_i = xs
     qk = jnp.matmul(q_in, jnp.swapaxes(k_in, -1, -2), precision=prec)
     if rep > 1:
       qk = jnp.broadcast_to(qk[:, :, None, :, :], (b, h_k, rep, chunk_size, chunk_size)).reshape(
@@ -394,13 +429,26 @@ def jax_chunk_gated_delta_rule(
     else:
       q_i, k_i = q_in, k_in
     v_new = v_i - jnp.matmul(k_cd_i, carry, precision=prec)
-    attn_inter = jnp.matmul(q_i * jnp.expand_dims(jnp.exp(g_i), -1), carry, precision=prec)
+    g_exp_fwd = jnp.exp(g_i) if m_in_i is None else jnp.exp(g_i) * m_in_i
+    attn_inter = jnp.matmul(q_i * jnp.expand_dims(g_exp_fwd, -1), carry, precision=prec)
     core_out = attn_inter + jnp.matmul(qk * dm_i, v_new, precision=prec)
     decay_last = jnp.expand_dims(jnp.exp(g_i[..., -1:]), -1)
-    k_decay = k_i * jnp.expand_dims(jnp.exp(g_i[..., -1:] - g_i), -1)
-    return carry * decay_last + jnp.matmul(jnp.swapaxes(k_decay, -1, -2), v_new, precision=prec), core_out
+    if m_keep_i is not None:
+      decay_last = decay_last * jnp.expand_dims(m_keep_i, -1)
+    if m_out_i is not None:
+      bwd_diff = jnp.where(m_out_i > 0.5, g_i[..., -1:] - g_i, -1e30)
+      g_diff_exp_state = jnp.expand_dims(jnp.exp(bwd_diff) * m_out_i, -1)
+    else:
+      g_diff_exp_state = jnp.expand_dims(jnp.exp(g_i[..., -1:] - g_i), -1)
+    k_decay = k_i * g_diff_exp_state
+    new_carry = carry * decay_last + jnp.matmul(jnp.swapaxes(k_decay, -1, -2), v_new, precision=prec)
+    if valid_i is not None:
+      core_out = jnp.where(valid_i[..., None], core_out, 0.0)
+    return new_carry, core_out
 
   xs = tuple(jnp.moveaxis(x, 2, 0) for x in (query, key, v_inv, k_cumdecay, decay_mask, g_cumsum))
+  if boundary is not None:
+    xs = xs + tuple(jnp.moveaxis(x, 2, 0) for x in (m_in, m_out, m_keep, valid_c))
   final_state, core_chunks = jax.lax.scan(_chunk_step, init_state, xs)
   core_out = jnp.moveaxis(core_chunks, 0, 2).reshape(b, h, total_s, d_v)
   core_out = jnp.swapaxes(core_out[:, :, :s, :], 1, 2).astype(init_dtype)
@@ -416,8 +464,10 @@ def jax_recurrent_gated_delta_rule(
     initial_state: jax.Array | None = None,
     output_final_state: bool = False,
     use_qk_l2norm_in_kernel: bool = True,
+    segment_ids: jax.Array | None = None,
+    init_seg: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
-  """Recurrent Gated DeltaNet forward pass in float32."""
+  """Recurrent Gated DeltaNet forward pass in float32 with sequence boundaries."""
   prec = jax.lax.Precision.HIGHEST
   init_dtype = value.dtype
   if use_qk_l2norm_in_kernel:
@@ -429,16 +479,30 @@ def jax_recurrent_gated_delta_rule(
   key, value, beta, g = (jnp.swapaxes(x.astype(jnp.float32), 1, 2) for x in (key, value, beta, g))
 
   init_state = _init_state((b, h, d_k, d_v), initial_state)
+  keep_t = valid_t = None
+  if segment_ids is not None:
+    keep, valid = gdn_boundary.prepare_recurrent_masks(segment_ids, g, initial_state=initial_state, init_seg=init_seg)
+    keep_t, valid_t = jnp.moveaxis(keep, 2, 0), jnp.moveaxis(valid, 2, 0)
 
   def _step(state, inputs):
-    q_t, k_t, v_t, beta_t, g_t = inputs
+    if keep_t is None:
+      q_t, k_t, v_t, beta_t, g_t = inputs
+    else:
+      q_t, k_t, v_t, beta_t, g_t, keep_i, valid_i = inputs
     state = state * jnp.expand_dims(jnp.exp(g_t), (-1, -2))
+    if keep_t is not None:
+      state = state * keep_i[..., None, None]
     kv_mem = jnp.squeeze(jnp.matmul(jnp.expand_dims(k_t, -2), state, precision=prec), -2)
     delta = (v_t - kv_mem) * jnp.expand_dims(beta_t, -1)
     state = state + jnp.matmul(jnp.expand_dims(k_t, -1), jnp.expand_dims(delta, -2), precision=prec)
-    return state, jnp.squeeze(jnp.matmul(jnp.expand_dims(q_t, -2), state, precision=prec), -2)
+    out_t = jnp.squeeze(jnp.matmul(jnp.expand_dims(q_t, -2), state, precision=prec), -2)
+    if valid_t is not None:
+      out_t = out_t * valid_i[..., None]
+    return state, out_t
 
   xs = tuple(jnp.moveaxis(x, 2, 0) for x in (query, key, value, beta, g))
+  if keep_t is not None:
+    xs = xs + (keep_t, valid_t)
   final_state, outs = jax.lax.scan(_step, init_state, xs)
   core_out = jnp.swapaxes(jnp.moveaxis(outs, 0, 2), 1, 2).astype(init_dtype)
   return core_out, (final_state if output_final_state else None)
@@ -494,6 +558,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     if chunk_inverse not in ("solve", "block_doubling"):
       raise ValueError(f"Expected chunk_inverse in ('solve', 'block_doubling'), got {chunk_inverse!r}.")
     self.emb_dim, self.chunk_size, self.chunk_inverse = emb_dim, chunk_size, chunk_inverse
+    self.conv_kernel_size = conv_kernel_size
     self.num_k_heads, self.num_v_heads = num_k_heads, num_v_heads
     if num_v_heads % num_k_heads != 0:
       raise ValueError(f"num_v_heads ({num_v_heads}) must be divisible by num_k_heads ({num_k_heads}).")
@@ -535,13 +600,22 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       attention_mask: jax.Array | None = None,
       initial_state: jax.Array | None = None,
       output_final_state: bool = False,
+      segment_ids: jax.Array | None = None,
+      init_seg: jax.Array | None = None,
   ) -> jax.Array | tuple[jax.Array, jax.Array | None]:
     if attention_mask is not None:
       hidden_states = (hidden_states * jnp.expand_dims(attention_mask, -1)).astype(hidden_states.dtype)
 
     b, s, _ = hidden_states.shape
     qkv = checkpoint_name(self.in_proj_qkv(hidden_states), "qkv_proj")
-    mixed_qkv = jax.nn.silu(self.conv1d(qkv))
+    if segment_ids is not None:
+      # Raw 1-indexed doc IDs: per-tap same-document masking.
+      conv_out = gdn_boundary.segmented_causal_depthwise_conv1d(
+          qkv, self.conv1d.kernel[...], segment_ids, self.conv_kernel_size, dtype=self.dtype
+      )
+      mixed_qkv = jax.nn.silu(conv_out.astype(jnp.float32)).astype(self.dtype)
+    else:
+      mixed_qkv = jax.nn.silu(self.conv1d(qkv))
     z = self.in_proj_z(hidden_states).reshape(b, s, self.num_v_heads, self.head_v_dim)
 
     beta = jax.nn.sigmoid(self.in_proj_b(hidden_states))
@@ -573,6 +647,8 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           initial_state=initial_state,
           output_final_state=output_final_state,
           use_qk_l2norm_in_kernel=True,
+          segment_ids=segment_ids,
+          init_seg=init_seg,
       )
     else:
       core_attn_out, last_state = jax_chunk_gated_delta_rule(
@@ -586,6 +662,8 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           output_final_state=output_final_state,
           use_qk_l2norm_in_kernel=True,
           chunk_inverse=self.chunk_inverse,
+          segment_ids=segment_ids,
+          init_seg=init_seg,
       )
     core_normed = self.norm(core_attn_out, z).reshape(b, s, self.value_dim)
     out = checkpoint_name(self.out_proj(core_normed), "out_proj")
@@ -1579,6 +1657,28 @@ def _mul_u64_bytes(tokens: jax.Array, mult_bytes: jax.Array) -> jax.Array:
   return jnp.stack(out, axis=-1)
 
 
+def _frozen_embed_lookup(embed: nnx.Embed, ids: jax.Array) -> jax.Array:
+  """Read-only `nnx.Embed` lookup with the table param detached.
+
+  `stop_gradient` applies both at the entry and inside `_lookup` so `shard_map`,
+  `jax.checkpoint` and `jax.lax.scan` never receive a table-shaped cotangent.
+  """
+
+  def _freeze(var: Any) -> Any:
+    if isinstance(var, nnx.Variable):
+      return var.replace(jax.lax.stop_gradient(var.get_value()))
+    return jax.lax.stop_gradient(var)
+
+  graphdef, params, rest = nnx.split(embed, nnx.Param, ...)
+  frozen_params = jax.tree.map(_freeze, params, is_leaf=lambda x: isinstance(x, nnx.Variable))
+
+  def _lookup(local_params: Any) -> jax.Array:
+    local_params = jax.tree.map(_freeze, local_params, is_leaf=lambda x: isinstance(x, nnx.Variable))
+    return nnx.merge(graphdef, local_params, rest)(ids)
+
+  return _lookup(frozen_params)
+
+
 class Qwen3_8NGramEmbedding(nnx.Module):
   """Hashed n-gram embedding table with SplitMix64 multipliers."""
 
@@ -1643,6 +1743,10 @@ class Qwen3_8NGramEmbedding(nnx.Module):
     self.ngram_embedding = nnx.Embed(
         self.padded_vocab_size, head_dim_per_ngram, dtype=dtype, param_dtype=weight_dtype, rngs=rngs
     )
+    # Frozen PLE table: `nnx.Embed` names its weight `embedding`. `UntrainableParam` keeps the
+    # checkpoint collection "params" and stops gradients on read, while `optimizers.untrainable_paths`
+    # can find it so `freeze_params` keeps AdamW m/v and weight decay off this table.
+    self.ngram_embedding.embedding = UntrainableParam(self.ngram_embedding.embedding.get_value())
 
   @property
   def head_vocab_sizes_arr(self) -> jax.Array:
@@ -1693,7 +1797,8 @@ class Qwen3_8NGramEmbedding(nnx.Module):
     mesh = jax.sharding.get_abstract_mesh()
     if not mesh.empty and mesh.size > 1:
       ngram_ids = jax.lax.with_sharding_constraint(ngram_ids, jax.sharding.PartitionSpec())
-    embeds = shard_batch(self.ngram_embedding(ngram_ids), self.sharding)
+    # Frozen PLE table: read-only lookup, no gradient back to the table.
+    embeds = shard_batch(_frozen_embed_lookup(self.ngram_embedding, ngram_ids), self.sharding)
     return embeds.reshape(input_ids.shape[0], -1, self.ple_embed_dim)
 
 
@@ -1726,6 +1831,7 @@ class Qwen3_8PLELayer(nnx.Module):
     self.emb_dim, self.hc_count = emb_dim, hc_count
     self.hc_hidden_size = emb_dim * hc_count
     self.short_conv_state_len = (ple_conv_kernel_size - 1) * ngram_size
+    self.ple_conv_kernel_size, self.ngram_size = ple_conv_kernel_size, ngram_size
     self.gate_scale = 1.0 / math.sqrt(emb_dim)
 
     self.ple_embedding = Qwen3_8NGramEmbedding(
@@ -1768,11 +1874,28 @@ class Qwen3_8PLELayer(nnx.Module):
         **_conv1d_kernel_metadata(sharding_obj, self.hc_hidden_size),
     )
 
-  def _short_conv(self, hidden_states: jax.Array) -> jax.Array:
-    padded = jnp.pad(hidden_states, ((0, 0), (self.short_conv_state_len, 0), (0, 0)))
-    return jax.nn.silu(self.conv1d(padded))
+  def _short_conv(self, hidden_states: jax.Array, segment_ids: jax.Array | None = None) -> jax.Array:
+    if segment_ids is not None:
+      conv_out = gdn_boundary.segmented_causal_dilated_depthwise_conv1d(
+          hidden_states,
+          self.conv1d.kernel[...],
+          segment_ids,
+          self.ple_conv_kernel_size,
+          self.ngram_size,
+          dtype=hidden_states.dtype,
+      )
+    else:
+      padded = jnp.pad(hidden_states, ((0, 0), (self.short_conv_state_len, 0), (0, 0)))
+      conv_out = self.conv1d(padded)
+    return jax.nn.silu(conv_out)
 
-  def __call__(self, hidden_states: jax.Array, input_ids: jax.Array, conv_mask: jax.Array | None = None) -> jax.Array:
+  def __call__(
+      self,
+      hidden_states: jax.Array,
+      input_ids: jax.Array,
+      conv_mask: jax.Array | None = None,
+      segment_ids: jax.Array | None = None,
+  ) -> jax.Array:
     """Forward pass injecting hashed n-gram features into hidden streams."""
     is_4d = hidden_states.ndim == 4
     b, s = hidden_states.shape[:2]
@@ -1794,7 +1917,7 @@ class Qwen3_8PLELayer(nnx.Module):
       m = conv_mask[:, :, None].astype(gated_flat.dtype)
       gated_flat, gated_norm = gated_flat * m, gated_norm * m
 
-    out_flat = gated_flat + self._short_conv(gated_norm)
+    out_flat = gated_flat + self._short_conv(gated_norm, segment_ids=segment_ids)
     if conv_mask is not None:
       # The dilated causal conv reads up to `short_conv_state_len` earlier positions, so without this the
       # right-padded positions after the last real token would pick up its activations.
@@ -1921,10 +2044,10 @@ class Qwen3_8DecoderLayer(nnx.Module):
     """Executes single decoder layer forward pass."""
     hidden_states = checkpoint_name(hidden_states, "decoder_layer_input")
     if self.ple is not None and ple_input_ids is not None:
-      hidden_states = hidden_states + self.ple(hidden_states, ple_input_ids, conv_mask=conv_mask)
+      hidden_states = hidden_states + self.ple(hidden_states, ple_input_ids, conv_mask=conv_mask, segment_ids=segment_ids)
     mixed, inject = self.attn_hyper_connection.before_block(hidden_states)
     if self.layer_type == "linear_attention":
-      attn_out, s_idx = self.linear_attn(mixed, attention_mask=conv_mask), None
+      attn_out, s_idx = self.linear_attn(mixed, attention_mask=conv_mask, segment_ids=segment_ids), None
     else:
       if return_aux or self.self_attn.attention_kernel == "dense":
         attn_out, s_idx = self.self_attn(
@@ -2088,7 +2211,7 @@ def apply_scanned_cycles(
       if p_def is not None and ple_input_ids is not None:
         return jax.lax.cond(
             cyc_idx == 0,
-            lambda x: x + nnx.merge(p_def, p_state)(x, ple_input_ids, conv_mask=conv_mask),
+            lambda x: x + nnx.merge(p_def, p_state)(x, ple_input_ids, conv_mask=conv_mask, segment_ids=segment_ids),
             lambda x: x,
             h,
         )
@@ -2128,7 +2251,7 @@ def apply_scanned_cycles(
   dyn_kw = {
       k: v for k, v in (("positions", positions), ("conv_mask", conv_mask), ("segment_ids", segment_ids)) if v is not None
   }
-  ple_kw = {"conv_mask": conv_mask} if conv_mask is not None else {}
+  ple_kw = {k: v for k, v in (("conv_mask", conv_mask), ("segment_ids", segment_ids)) if v is not None}
 
   def _run_slot(name: str, h_in: jax.Array, p_slice: Any, r_slice: Any, cyc_idx: jax.Array) -> Any:
     gd = sub_defs[name]
@@ -2610,6 +2733,17 @@ class Qwen3_8FlashNextModel(nnx.Module):
       raise ValueError(f"mtp_num_layers must be 0 or 1, got {mtp_layers}.")
     self.mtp = Qwen3_8MTPBlock(config, sharding=sharding, rngs=rngs) if mtp_layers > 0 else None
 
+  def logits_from_hidden_states_for_vocab_tiling(
+      self,
+      hidden_states: jax.Array,
+      deterministic: bool = True,
+      model_mode: str | None = None,
+      **kwargs: Any,
+  ) -> jax.Array:
+    """Projects post-mixer hidden states to logits for vocab tiling; chunk logits sharding is owned by the loss."""
+    del deterministic, model_mode, kwargs
+    return self.lm_head(hidden_states)
+
   def __call__(
       self,
       decoder_input_tokens: jax.Array,
@@ -2620,13 +2754,22 @@ class Qwen3_8FlashNextModel(nnx.Module):
       return_hidden_states: bool = False,
       return_aux: bool = False,
       return_mtp: bool = False,
+      return_mtp_hidden_states: bool = False,
       next_tokens: jax.Array | None = None,
       **kwargs: Any,
   ) -> Any:
-    """Forward pass computing language model logits and optional aux outputs."""
+    """Forward pass computing language model logits and optional aux outputs.
+
+    With `return_mtp_hidden_states=True` (requires `return_mtp` and `return_hidden_states`), the MTP
+    branch skips the dense `[batch, seq, vocab]` projection and returns the block's hidden states for
+    the vocabulary-tiled MTP CE instead: `(aux_dict, h_mixed, mtp_hidden_states)` under `return_aux`,
+    else `(mtp_hidden_states, h_mixed)`. Project them with
+    `logits_from_hidden_states_for_vocab_tiling`, since MTP shares `lm_head` with the main head.
+    """
     del enable_dropout, kwargs
-    if return_mtp and return_hidden_states:
-      raise ValueError("Simultaneous return_mtp=True and return_hidden_states=True is not supported.")
+    if return_mtp_hidden_states and not (return_mtp and return_hidden_states):
+      raise ValueError("return_mtp_hidden_states requires return_mtp=True and return_hidden_states=True.")
+    # Tiled CE needs post-mixer hidden states; the dense head is applied by the caller.
     if return_mtp:
       if self.mtp is None:
         raise ValueError("MTP module not initialized.")
@@ -2654,23 +2797,24 @@ class Qwen3_8FlashNextModel(nnx.Module):
           return_aux=return_aux,
       )
       mtp_h, mtp_aux = mtp_out if return_aux else (mtp_out, None)
+      if return_mtp_hidden_states:
+        if return_aux:
+          aux_dict = {"layer_aux": aux_list, "mtp_aux": mtp_aux}
+        return (aux_dict, h_mixed, mtp_h) if return_aux else (mtp_h, h_mixed)
       mtp_logits = shard_batch(self.lm_head(mtp_h), self.sharding)
-      logits = shard_batch(self.lm_head(h_mixed), self.sharding)
       if return_aux:
         aux_dict = {"layer_aux": aux_list, "mtp_aux": mtp_aux, "mtp_logits": mtp_logits}
-        return (logits, aux_dict)
-      return (logits, mtp_logits)
+      if return_hidden_states:
+        return (aux_dict, h_mixed) if return_aux else (mtp_logits, h_mixed)
+      logits = shard_batch(self.lm_head(h_mixed), self.sharding)
+      return (logits, aux_dict) if return_aux else (logits, mtp_logits)
 
-    out = self.decoder(
-        decoder_input_tokens,
-        decoder_positions,
-        decoder_segment_ids,
-        return_aux=return_aux,
-        return_pre_mixer=return_hidden_states,
-    )
-    if return_hidden_states or return_aux:
-      return (shard_batch(self.lm_head(out[0]), self.sharding), *out[1:])
-    return shard_batch(self.lm_head(out), self.sharding)
+    out = self.decoder(decoder_input_tokens, decoder_positions, decoder_segment_ids, return_aux=return_aux)
+    hidden_states = out[0] if return_aux else out
+    if return_hidden_states:
+      return (out[1], hidden_states) if return_aux else hidden_states
+    logits = shard_batch(self.lm_head(hidden_states), self.sharding)
+    return (logits, out[1]) if return_aux else logits
 
 
 def create_qwen3_8_flash_next_model(
