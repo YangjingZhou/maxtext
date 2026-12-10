@@ -2845,6 +2845,14 @@ class Qwen3_8FlashNext(BaseModel):
           " the compute dtype (no float32 copies of the residual are saved or re-read in the backward pass)."
       ),
   )
+  gdn_conv_boundary_elementwise: bool = Field(
+      False,
+      description=(
+          "Qwen3.8 GDN segmented causal conv: compute the document-boundary taps as a float32 sum of per-tap products"
+          " instead of the stacked bskc,kc->bsc einsum. Same products; the weight gradient becomes one reduction per"
+          " tap instead of a convolution whose output layout XLA may pick lane-sparse. Numerics/performance only."
+      ),
+  )
   gdn_kernel: Literal["jax", "tokamax_gdn"] = Field(
       "jax",
       description=(

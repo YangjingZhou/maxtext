@@ -301,8 +301,14 @@ def _compute_segmented_conv1d_core(
     conv_halo_seg: None | Array,
     out_dtype: DType,
     out_sharding: P | None = None,
+    boundary_elementwise: bool = False,
 ) -> Array:
-  """Core per-tap same-document depthwise Conv1D keeping conv_input in qkv.dtype."""
+  """Core per-tap same-document depthwise Conv1D keeping conv_input in qkv.dtype.
+
+  `boundary_elementwise` computes the document-boundary taps as a sum of per-tap products instead of the stacked
+  `bskc,kc->bsc` einsum (same products, float32 sum over the taps). Its weight gradient is then a plain reduction
+  per tap, whereas the einsum's can be lowered as a convolution with a lane-sparse output layout.
+  """
   batch, seq_len, channels = qkv.shape
   seg_pos = jnp.maximum(seg_2d.astype(jnp.int32), 0)
   valid_mask = (seg_pos > 0)[:, :, None]
@@ -339,24 +345,27 @@ def _compute_segmented_conv1d_core(
       has_cross_doc = has_cross_doc | (
           (seg_pos > 0) & (full_seg[:, k : k + seq_len] > 0) & (full_seg[:, k : k + seq_len] != seg_pos)
       )
-    taps = jnp.stack(
-        [
-            jnp.where(
-                (has_cross_doc & (full_seg[:, k : k + seq_len] == seg_pos))[:, :, None],
-                conv_input_masked[:, k : k + seq_len, :],
-                zero_in,
-            )
-            for k in range(kernel_size)
-        ],
-        axis=2,
-    )
-    boundary_out = jnp.einsum(
-        "bskc,kc->bsc",
-        taps,
-        conv_weight_3d[:, 0, :],
-        precision=lax.Precision.HIGHEST,
-        preferred_element_type=jnp.float32,
-    )
+    tap_list = [
+        jnp.where(
+            (has_cross_doc & (full_seg[:, k : k + seq_len] == seg_pos))[:, :, None],
+            conv_input_masked[:, k : k + seq_len, :],
+            zero_in,
+        )
+        for k in range(kernel_size)
+    ]
+    if boundary_elementwise:
+      w_taps = conv_weight_3d[:, 0, :].astype(jnp.float32)
+      boundary_out = tap_list[0].astype(jnp.float32) * w_taps[0]
+      for k in range(1, kernel_size):
+        boundary_out = boundary_out + tap_list[k].astype(jnp.float32) * w_taps[k]
+    else:
+      boundary_out = jnp.einsum(
+          "bskc,kc->bsc",
+          jnp.stack(tap_list, axis=2),
+          conv_weight_3d[:, 0, :],
+          precision=lax.Precision.HIGHEST,
+          preferred_element_type=jnp.float32,
+      )
     conv_out = jnp.where(has_cross_doc[:, :, None], boundary_out, base_out)
   else:
     conv_out = base_out
@@ -381,6 +390,7 @@ def segmented_causal_depthwise_conv1d(
     cp_axes: tuple[str, ...] = (),
     shard_mode: ShardMode = ShardMode.AUTO,
     gdn_head_axis: str = KV_HEAD,
+    boundary_elementwise: bool = False,
 ) -> Array:
   """Causal depthwise Conv1D with per-tap same-document masking and zero output on padding.
 
@@ -459,6 +469,7 @@ def segmented_causal_depthwise_conv1d(
           halo_qkv if halo_len > 0 else None,
           halo_seg if halo_len > 0 else None,
           out_dtype,
+          boundary_elementwise=boundary_elementwise,
       )
 
     return _shard_mapped_conv(qkv, conv_weight_3d, conv_bias, seg_2d)
@@ -488,6 +499,7 @@ def segmented_causal_depthwise_conv1d(
           conv_halo_seg,
           out_dtype,
           out_sharding=P(qkv_spec[0], qkv_spec[1], qkv_spec[2]),
+          boundary_elementwise=boundary_elementwise,
       )
 
   if conv_halo_seg is None:
@@ -504,6 +516,7 @@ def segmented_causal_depthwise_conv1d(
       conv_state,
       conv_halo_seg,
       out_dtype,
+      boundary_elementwise=boundary_elementwise,
   )
 
 

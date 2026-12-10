@@ -42,6 +42,7 @@ def segmented_causal_depthwise_conv1d(
     segment_ids: jax.Array,
     kernel_size: int,
     dtype: Any | None = None,
+    boundary_elementwise: bool = False,
 ) -> jax.Array:
   """Causal depthwise Conv1D with per-tap same-document masking; `gdn_packing` canonicalizes raw IDs."""
   return gdn_packing.segmented_causal_depthwise_conv1d(
@@ -51,6 +52,7 @@ def segmented_causal_depthwise_conv1d(
       segment_ids=segment_ids,
       kernel_size=kernel_size,
       dtype=dtype,
+      boundary_elementwise=boundary_elementwise,
   )
 
 
