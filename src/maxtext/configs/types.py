@@ -2860,6 +2860,23 @@ class Qwen3_8FlashNext(BaseModel):
       False,
       description="gdn_kernel='tokamax_gdn': Newton-Schulz refined bfloat16 triangular inverse with float32 residuals.",
   )
+  gdn_tokamax_chunk_size: int = Field(
+      0, ge=0, description="gdn_kernel='tokamax_gdn': kernel chunk length (packed: 16/32/64/128); 0 = gdn_chunk_size."
+  )
+  gdn_tokamax_chain_precision: Literal["highest", "high", "default"] = Field(
+      "highest",
+      description="gdn_kernel='tokamax_gdn': Mosaic matmul precision of the serial state chain (w @ h, k^T @ v_new).",
+  )
+  gdn_tokamax_mini_batch: int = Field(
+      0, ge=0, description="gdn_kernel='tokamax_gdn': value heads per kernel grid step; 0 = kernel heuristic."
+  )
+  gdn_conv_impl: Literal["gather", "shift"] = Field(
+      "gather",
+      description=(
+          "Qwen3.8 GDN packed causal conv1d: 'gather' (full conv plus stacked boundary taps) or 'shift' (kernel_size"
+          " masked shifted multiply-adds in one fusion; same float32 math)."
+      ),
+  )
   qsa_indexer_mask: Literal["gather", "reshape"] = Field(
       "gather",
       description=(

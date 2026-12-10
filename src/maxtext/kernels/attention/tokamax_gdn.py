@@ -53,12 +53,27 @@ def enable_cross_compile() -> None:
     absl_flags.FLAGS.vgdn_tokamax_cross_compile = True
 
 
-def _tokamax_tpu_gdn_op(*, chunk_size: int, two_pass_bf16: bool) -> Callable[..., tuple[Array, Array | None]]:
+def set_chain_precision(precision: str) -> None:
+  """Sets the vendored kernels' serial state-chain matmul precision (`highest`, `high`, `default`), process-wide.
+
+  Read when the kernels are traced (forward and custom-VJP backward), so it is a global flag, not a context.
+  """
+  from absl import flags as absl_flags  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+  from maxtext.kernels.attention.third_party_gdn.tokamax._src import config as gdn_config  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+
+  del gdn_config  # Imported to define the flag.
+  if absl_flags.FLAGS["vgdn_tokamax_kda_chain_precision"].value != precision:
+    absl_flags.FLAGS.vgdn_tokamax_kda_chain_precision = precision
+
+
+def _tokamax_tpu_gdn_op(
+    *, chunk_size: int, two_pass_bf16: bool, mini_batch: int | None = None
+) -> Callable[..., tuple[Array, Array | None]]:
   """Returns a configured `tokamax.ops.tpu.GatedDeltaNet` op, or raises a clear `ImportError`."""
   try:
     from maxtext.kernels.attention.third_party_gdn.tokamax._src.ops.kda import pallas_mosaic_tpu as gdn_tpu  # pylint: disable=import-outside-toplevel,g-import-not-at-top
 
-    cfg = gdn_tpu.Config(chunk_size=chunk_size, two_pass_bf16=two_pass_bf16)
+    cfg = gdn_tpu.Config(chunk_size=chunk_size, two_pass_bf16=two_pass_bf16, mini_batch=mini_batch)
     return gdn_tpu.PallasMosaicTpuGatedDeltaNet(config=cfg)
   except (ImportError, AttributeError, TypeError) as e:
     raise ImportError(
@@ -167,6 +182,7 @@ def tokamax_chunk_gated_delta_rule(
     residual_checkpoint_name: str | None = TOKAMAX_GDN_RESIDUAL_CHECKPOINT_NAME,
     cp_residual_checkpoint_name: str | None = TOKAMAX_GDN_CP_RESIDUAL_CHECKPOINT_NAME,
     implementation: str | Sequence[str] | None = None,
+    mini_batch: int | None = None,
 ) -> tuple[Array, Array | None]:
   """Evaluates chunked Gated Delta Net via `tokamax.ops.gated_delta_net` in `[B, T, H, D]` layout.
 
@@ -194,6 +210,7 @@ def tokamax_chunk_gated_delta_rule(
     residual_checkpoint_name: `jax.ad_checkpoint.checkpoint_name` tag for chunk state residuals.
     cp_residual_checkpoint_name: `jax.ad_checkpoint.checkpoint_name` tag for sequence-CP incoming state.
     implementation: Optional explicit Tokamax backend override (`"mosaic"` or `"xla"`).
+    mini_batch: Optional value heads per Mosaic grid step (multiple of the GQA group, divides `H_V`).
 
   Returns:
     `(output, final_state)` with `output` matching `query.dtype` and `final_state` in `compute_dtype` (or `None`).
@@ -269,8 +286,8 @@ def tokamax_chunk_gated_delta_rule(
       "residual_checkpoint_name": residual_checkpoint_name,
   }
 
-  if two_pass_bf16 and resolved_impl == "mosaic":
-    mosaic_op = _tokamax_tpu_gdn_op(chunk_size=chunk_size, two_pass_bf16=True)
+  if (two_pass_bf16 or mini_batch is not None) and resolved_impl == "mosaic":
+    mosaic_op = _tokamax_tpu_gdn_op(chunk_size=chunk_size, two_pass_bf16=two_pass_bf16, mini_batch=mini_batch)
     out, final_state = mosaic_op(**call_kwargs)
   else:
     out, final_state = gated_delta_net(**call_kwargs, implementation=resolved_impl)

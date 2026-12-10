@@ -58,7 +58,7 @@ def _rel_l2(a, r):
 NAMES = ("out", "dq", "dk", "dv", "dg", "dbeta")
 
 
-def rel_errors(seq, packed, precision, h_k=2, h=6, d=128, implementation="mosaic"):
+def rel_errors(seq, packed, precision, h_k=2, h=6, d=128, implementation="mosaic", chunk_size=64, mini_batch=None):
   """Returns {name: rel L2} of the tokamax_gdn path vs the float32 HIGHEST JAX reference."""
   b = 2
   q, k, v, g, bl, w = _inputs(seq + int(packed), b, seq, h_k, h, d)
@@ -70,7 +70,16 @@ def rel_errors(seq, packed, precision, h_k=2, h=6, d=128, implementation="mosaic
 
   def ker(q, k, v, g, bl):
     return m.tokamax_gdn_chunk_gated_delta_rule_m3(
-        q, k, v, g, bl, chunk_size=64, segment_ids=seg, matmul_precision=precision, implementation=implementation
+        q,
+        k,
+        v,
+        g,
+        bl,
+        chunk_size=chunk_size,
+        segment_ids=seg,
+        matmul_precision=precision,
+        implementation=implementation,
+        mini_batch=mini_batch,
     )
 
   def run(f):
@@ -95,6 +104,38 @@ class GdnTokamaxTest(parameterized.TestCase):
     errs = rel_errors(256, packed, "high")
     for n, e in errs.items():
       self.assertLess(e, 3e-2, msg=f"{n}: {e}")
+
+  @parameterized.product(chunk_size=(32, 128))
+  def test_packed_chunk_sizes(self, chunk_size):
+    errs = rel_errors(256, True, "highest", chunk_size=chunk_size)
+    for n, e in errs.items():
+      self.assertLess(e, 1e-4, msg=f"{n}: {e}")
+
+  def test_packed_mini_batch(self):
+    errs = rel_errors(256, True, "highest", h_k=2, h=12, mini_batch=6)
+    for n, e in errs.items():
+      self.assertLess(e, 1e-4, msg=f"{n}: {e}")
+
+
+class GdnShiftConvTest(parameterized.TestCase):
+
+  def test_shift_conv_matches_gather_conv(self):
+    from maxtext.m3.models.qwen3_8_flash_next import gdn_boundary  # pylint: disable=import-outside-toplevel
+
+    s, c, kw = 256, 384, 4
+    ks = jax.random.split(jax.random.PRNGKey(0), 3)
+    # float32 operands: both paths accumulate in float32, so a bfloat16 dx would only measure its own rounding.
+    x = jax.random.normal(ks[0], (2, s, c))
+    wt = jax.random.normal(ks[1], (kw, 1, c))
+    ct = jax.random.normal(ks[2], (2, s, c))
+    seg = _segments(s).at[0, 60:62].set(7)  # a 2-token document between two others
+    def run(f):
+      out, vjp = jax.vjp(lambda x, w: f(x, w, seg, kw, dtype=jnp.float32), x, wt)
+      return (out,) + vjp(ct)
+    ref = jax.jit(lambda: run(gdn_boundary.segmented_causal_depthwise_conv1d))()
+    got = jax.jit(lambda: run(gdn_boundary.segmented_causal_depthwise_conv1d_shift))()
+    for n, a, r in zip(("out", "dx", "dw"), got, ref):
+      self.assertLess(_rel_l2(a, r), 1e-6, msg=n)
 
 
 if __name__ == "__main__":

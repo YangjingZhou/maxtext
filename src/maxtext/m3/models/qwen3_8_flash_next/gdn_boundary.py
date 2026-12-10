@@ -54,6 +54,33 @@ def segmented_causal_depthwise_conv1d(
   )
 
 
+def segmented_causal_depthwise_conv1d_shift(
+    qkv: jax.Array,
+    conv_weight: jax.Array,
+    segment_ids: jax.Array,
+    kernel_size: int,
+    dtype: Any | None = None,
+) -> jax.Array:
+  """Same result as `segmented_causal_depthwise_conv1d`, as kernel_size shifted multiply-adds (one fusion).
+
+  Output t sums w[K-1-lag] * x[t-lag] over the lags whose token is in t's canonical document; padding tokens
+  (id <= 0) contribute nothing and output 0. float32 accumulation, like the HIGHEST-precision reference.
+  """
+  b, s, _ = qkv.shape
+  seg = canonicalize_segment_ids(jnp.broadcast_to(segment_ids, (b, s)))
+  valid = seg > 0
+  w = conv_weight.reshape(kernel_size, -1).astype(jnp.float32)
+  x = jnp.where(valid[:, :, None], qkv, jnp.zeros((), qkv.dtype)).astype(jnp.float32)
+  acc = x * w[kernel_size - 1]
+  for lag in range(1, min(kernel_size, s)):
+    x_lag = jnp.pad(x[:, : s - lag], ((0, 0), (lag, 0), (0, 0)))
+    seg_lag = jnp.pad(seg[:, : s - lag], ((0, 0), (lag, 0)))
+    same = (seg_lag == seg) & valid
+    acc = acc + jnp.where(same[:, :, None], x_lag, 0.0) * w[kernel_size - 1 - lag]
+  acc = jnp.where(valid[:, :, None], acc, 0.0)
+  return acc.astype(dtype if dtype is not None else qkv.dtype)
+
+
 def segmented_causal_dilated_depthwise_conv1d(
     qkv: jax.Array,
     conv_weight: jax.Array,
