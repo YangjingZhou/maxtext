@@ -411,7 +411,8 @@ class MetricLoggerHostMaterializationTest(unittest.TestCase):
       logger.record_train_metrics(metrics_step2, step=2, step_time=0.5)
       logger.record_train_metrics(metrics_step3, step=3, step_time=0.5)
 
-    mock_local_devices.assert_called_once_with(backend="cpu")
+    # One cached host-CPU lookup, then one backend-less call per step for the HBM sample.
+    self.assertEqual(mock_local_devices.call_args_list, [mock.call(backend="cpu"), mock.call(), mock.call()])
     self.assertEqual(mock_default_dev.call_count, 2)
     mock_default_dev.assert_called_with(cpu_dev)
     lr_key = "learning/current_learning_rate"
@@ -442,7 +443,8 @@ class MetricLoggerHostMaterializationTest(unittest.TestCase):
           logger.record_train_metrics(metrics_step1, step=1, step_time=0.5)
           logger.record_train_metrics(metrics_step2, step=2, step_time=0.5)
 
-        mock_local.assert_called_once_with(backend="cpu")
+        # The host-CPU lookup runs once and stays cached; each step then makes one backend-less call for the HBM sample.
+        self.assertEqual(mock_local.call_args_list, [mock.call(backend="cpu"), mock.call(), mock.call()])
         mock_log.assert_called_once()
         self.assertIn("JAX_PLATFORMS", mock_log.call_args[0][0])
         lr_key = "learning/current_learning_rate"

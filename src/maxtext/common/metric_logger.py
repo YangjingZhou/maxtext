@@ -22,6 +22,7 @@ import sys
 import queue
 import enum
 import datetime
+import numbers
 
 import numpy as np
 
@@ -81,7 +82,62 @@ def _prepare_metrics_for_json(metrics, step, run_name):
   metrics_dict = {val: float(metrics["scalar"][val]) for val in metrics["scalar"]}
   metrics_dict["step"] = float(step)
   metrics_dict["run_name"] = run_name
+  # Every process appends its own rows, so a row is only attributable to a host once it carries its index.
+  metrics_dict["host"] = jax.process_index()
   return metrics_dict
+
+
+_GIB = float(2**30)
+
+
+def _counted_bytes(value):
+  """Returns `value` when the backend reported a count of bytes, else None. -1 is jax's code for an unavailable stat."""
+  if isinstance(value, bool) or not isinstance(value, numbers.Real) or value < 0:
+    return None
+  return value
+
+
+def _sample_hbm_gib():
+  """Reads the HBM counters of this process's local devices as (peak GiB, in-use GiB, smallest limit GiB or None).
+
+  Each value is divided by 2**30 like `max_utils.print_mem_stats` and is the largest / smallest over
+  `jax.local_devices()`, i.e. only the devices of this process; every process reports its own, so the rows of
+  different processes describe different devices.
+
+  - peak is `peak_bytes_in_use`, the allocator's high-water mark: XLA never resets it, so it accumulates over the
+    whole process rather than the current step, and it keeps the largest amount the run has reached so far. On TPU
+    the counter excludes XLA program temporaries (see `training_engine/README.md`), so it can be below the true
+    peak of a step. A device whose `peak_bytes_in_use` is missing, None, -1 or not a number answers with its
+    `bytes_in_use`.
+  - in use is `bytes_in_use` at the time of the call: an instantaneous sample, not a maximum.
+  - limit is the smallest `bytes_limit`, or None when any device reports none.
+
+  Returns None when any device cannot report `bytes_in_use`, so that the caller adds no HBM scalar: CPU devices
+  answer `memory_stats()` with None, backends without memory stats raise NotImplementedError, and non-addressable
+  Pathways IFRT devices raise RuntimeError. Telemetry must not take training down either way. This is an allocator
+  query, not a device transfer (no `device_get`, no `block_until_ready`), so nothing is waited for.
+  """
+  try:
+    stats = []
+    for device in jax.local_devices():
+      memory_stats = getattr(device, "memory_stats", None)
+      if not callable(memory_stats):
+        return None
+      stats.append(memory_stats() or {})
+    bytes_in_use = [_counted_bytes(device_stats.get("bytes_in_use")) for device_stats in stats]
+    if not bytes_in_use or any(value is None for value in bytes_in_use):
+      return None
+    peak_bytes = []
+    for device_stats, in_use in zip(stats, bytes_in_use):
+      peak = _counted_bytes(device_stats.get("peak_bytes_in_use"))
+      peak_bytes.append(in_use if peak is None else peak)
+    limit = [_counted_bytes(device_stats.get("bytes_limit")) for device_stats in stats]
+    limit_gib = min(limit) / _GIB if all(limit) else None
+    return max(peak_bytes) / _GIB, max(bytes_in_use) / _GIB, limit_gib
+  except (RuntimeError, NotImplementedError, TypeError, ValueError):
+    # RuntimeError: the backend refuses the query. NotImplementedError: the backend has no memory stats.
+    # TypeError / ValueError: a backend reported a value that is not a number of bytes.
+    return None
 
 
 def _is_concrete_jax_array(val):
@@ -414,7 +470,9 @@ class MetricLogger:
   def write_metrics_locally(self, metrics, step):
     """Writes metrics locally for testing."""
     with open(self.config.metrics_file, "a", encoding="utf8") as local_metrics_file:
-      if step == 0:
+      # Only process 0 starts a fresh file at step 0. Every process writes this file, so on a path the processes
+      # share, a non-zero process truncating here would erase the rows process 0 has already written.
+      if step == 0 and jax.process_index() == 0:
         local_metrics_file.truncate(0)
 
       metrics_dict = _prepare_metrics_for_json(metrics, step, self.config.run_name)
@@ -663,6 +721,16 @@ class MetricLogger:
       if peak_tflops is not None and float(peak_tflops) > 0.0:
         per_device_tflops_per_sec = self.metadata[MetadataKey.PER_DEVICE_TFLOPS] / step_time
         metrics["scalar"].update({"perf/mfu": per_device_tflops_per_sec / float(peak_tflops)})
+    # Runtime observation rather than a config-driven metric, so it is sampled on every step including rampup.
+    # `perf/peak_hbm_gib` is the cumulative high-water mark since the process started and `perf/hbm_in_use_gib`
+    # the instantaneous amount at this call, both as the largest value over this process's own local devices; each
+    # process reports its own devices, and only process 0 reaches TensorBoard. `_sample_hbm_gib` has the definitions.
+    hbm = _sample_hbm_gib()
+    if hbm is not None:
+      peak_hbm_gib, hbm_in_use_gib, hbm_limit_gib = hbm
+      metrics["scalar"].update({"perf/peak_hbm_gib": peak_hbm_gib, "perf/hbm_in_use_gib": hbm_in_use_gib})
+      if hbm_limit_gib is not None:
+        metrics["scalar"].update({"perf/hbm_utilization_pct": 100.0 * peak_hbm_gib / hbm_limit_gib})
     if self.performance_metric_queue:
       self.performance_metric_queue.put(step_time)
 
