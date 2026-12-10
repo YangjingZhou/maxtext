@@ -54,6 +54,10 @@ SHARDED_EXECUTOR_KINDS: tuple[str, ...] = ("gmm_v2", "tokamax")
 _COMBINE_DTYPE = jnp.float32
 _TOKAMAX_M_ALIGN = 256
 _TOKAMAX_KN_ALIGN = 128
+# Leading EP overflow rounds that are unrolled as straight-line conditionals instead of being iterations of the
+# fixed-length fallback `lax.scan`. The scan cannot exit early (`lax.while_loop` has no VJP), so every iteration is
+# executed even when idle, and each one threads the `f32[num_tokens * top_k, d_model]` accumulator through the carry.
+_OVERFLOW_UNROLLED_ROUNDS = 2
 
 
 def _align_up(value: int, multiple: int) -> int:
@@ -1677,6 +1681,15 @@ def _sharded_grouped(
     )
 
     # Bounded receive buffer + conditional overflow round(s) with zero dropped tokens.
+    #
+    # Only the rounds that are actually needed should cost anything. The fallback is a fixed-length `lax.scan` because
+    # `lax.while_loop` cannot be differentiated, and the receive buffer is only a small multiple of the mean load. On a
+    # profiled run (ep_size=64, buffer factor 2.0 => 31 rounds) a single overloaded destination ran all 31 iterations,
+    # 62 per step with the backward recomputation, each one threading a 1.68 GB `f32[163840, 2560]` accumulator
+    # through the carry even when the round had nothing to dispatch. Rounds are therefore peeled off the front of the
+    # scan: entering the overflow branch means the first dispatch overflowed, so the second round is unconditional,
+    # the following `_OVERFLOW_UNROLLED_ROUNDS - 1` rounds are single conditionals, and only the remainder can reach
+    # the scan. The sequence of dispatches is identical to the old scan, iteration for iteration.
     if eff_dbf > 0.0 and recv_buf_len < ep_size * num_slots:
       max_overflow_rounds = max(1, int(math.ceil((ep_size * num_slots) / recv_buf_len)) - 1)
 
@@ -1700,6 +1713,13 @@ def _sharded_grouped(
               s_rows, s_idx, cur_valid, recv_buf_len, round_projs, clamp_to_buf=True
           )
           return cur_acc + extra_slots, next_valid, next_ov
+
+        def _keep_state(op: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+          return op
+
+        @functools.partial(jax.checkpoint, policy=jax.checkpoint_policies.nothing_saveable)
+        def _do_round_ckpt(op: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array, jax.Array]:
+          return _do_round(op, projs_tup)
 
         def _skip_round(op: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array, jax.Array]:
           cur_acc, cur_valid = op
@@ -1728,7 +1748,7 @@ def _sharded_grouped(
               (c_acc, c_valid),
           )
 
-        def _run_multi_overflow(op: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array, jax.Array]:
+        def _run_multi_overflow(op: tuple[jax.Array, jax.Array], length: int) -> tuple[jax.Array, jax.Array]:
           init_acc, init_valid = op
 
           def _ov_scan_body(state, _):
@@ -1736,15 +1756,33 @@ def _sharded_grouped(
             next_state = _ov_step(c_acc, c_valid, c_ov, *projs_tup)
             return next_state, None
 
+          # The scan's first iteration sees `c_ov=True`, so it dispatches a round; later ones only while overflowing.
           final_state, _ = jax.lax.scan(
               _ov_scan_body,
               (init_acc, init_valid, jnp.bool_(True)),
               None,
-              length=max_overflow_rounds,
+              length=length,
           )
-          return final_state
+          acc, valid, _ = final_state
+          return acc, valid
 
-        out_acc, _, _ = jax.lax.cond(ov_init, _run_multi_overflow, _skip_round, (acc_slots, r_valid_init))
+        unrolled_rounds = min(_OVERFLOW_UNROLLED_ROUNDS, max_overflow_rounds)
+
+        def _run_overflow(op: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+          acc, valid, ov = _do_round_ckpt(op)
+          for _ in range(unrolled_rounds - 1):
+            acc, valid, ov = _ov_step(acc, valid, ov, *projs_tup)
+          if max_overflow_rounds > unrolled_rounds:
+            # Still overflowing after the unrolled rounds: fall back to the fixed-length scan for the remainder.
+            acc, valid = jax.lax.cond(
+                ov,
+                functools.partial(_run_multi_overflow, length=max_overflow_rounds - unrolled_rounds),
+                _keep_state,
+                (acc, valid),
+            )
+          return acc, valid
+
+        out_acc, _ = jax.lax.cond(ov_init, _run_overflow, _keep_state, (acc_slots, r_valid_init))
         return out_acc
 
       safe_slots = _maybe_run_overflow_rounds(safe_slots, slot_rows, safe_idx, rem_valid, any_overflow, *local_projs)

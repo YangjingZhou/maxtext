@@ -3531,5 +3531,131 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
       _assert_matches(got_div, grads_div, ref_div, grads_ref_div)
 
 
+def _jaxpr_eqs(jaxpr):
+  """Yields every equation of `jaxpr`, descending into nested jaxprs (cond branches, scan/remat bodies)."""
+  jaxpr_type = type(jaxpr)
+  pending = [jaxpr]
+  while pending:
+    node = pending.pop()
+    if isinstance(node, jaxpr_type):
+      for eq in node.eqns:
+        yield eq
+        pending.append(eq.params)
+    elif isinstance(node, dict):
+      pending.extend(node.values())
+    elif isinstance(node, (tuple, list)):
+      pending.extend(node)
+
+
+def _jaxpr_scan_lengths(jaxpr) -> list[int]:
+  """Collects the static `length` of every `scan` equation in `jaxpr`, including nested ones."""
+  return [eq.params["length"] for eq in _jaxpr_eqs(jaxpr) if eq.primitive.name == "scan"]
+
+
+class MoEOverflowRoundsStructureTest(parameterized.TestCase):
+  """Verifies the EP overflow rounds: unrolled leading conditionals, then the fixed-length fallback `lax.scan`."""
+
+  # Every slot from all 4 EP ranks targets experts 0 and 1 of EP rank 0, i.e. a 4.0x load on that rank.
+  FULL_SKEW_IDX = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), (4, 8, 2))
+
+  @staticmethod
+  def _executor(dbf):
+    return m3_moe.MoEExecutor(
+        kind="tokamax",
+        batch="expert",
+        experts="expert",
+        mlp="tensor",
+        dropless_buffer_factor=dbf,
+    )
+
+  @staticmethod
+  def _inputs():
+    x, weights, _, _ = _make_routing_inputs(batch=4, length=8, embed=16, num_experts=8, top_k=2)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=8, embed=16, mlp=12)
+    target = jax.random.normal(jax.random.PRNGKey(161), x.shape, dtype=jnp.float32)
+    return x, weights, wi_0, wi_1, wo, target
+
+  def test_full_skew_four_rounds_match_dense_across_unrolled_and_fallback_rounds(self):
+    """dbf=1.0 => `recv_buf_len == num_slots`, so the 4.0x skew needs the first dispatch + 3 overflow rounds.
+
+    The rounds are the unrolled second and third rounds and one round of the fallback scan; dropping any of them
+    would leave tokens undelivered and break the match with DENSE.
+    """
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 JAX devices.")
+    idx = self.FULL_SKEW_IDX
+    stats = m3_moe.compute_ep_overflow_stats(idx, num_experts=8, ep_size=4, dropless_buffer_factor=1.0)
+    self.assertTrue(stats["overflow_triggered"])
+    self.assertEqual(stats["overflow_rounds"], 3)
+    self.assertEqual(stats["tokens_dropped"], 0)
+    x, weights, wi_0, wi_1, wo, target = self._inputs()
+
+    def _sep_loss(ex):
+      def _fn(x_in, w_in, w0, w1, w_out):
+        y = m3_moe.routed_experts(x_in, w_in, idx, w0, w1, w_out, executor=ex)
+        return jnp.sum((y - target) ** 2)
+
+      return _fn
+
+    def _fused_loss(ex):
+      def _fn(x_in, w_in, w_gu, w_out):
+        y = m3_moe.routed_experts_fused(x_in, w_in, idx, w_gu, w_out, executor=ex)
+        return jnp.sum((y - target) ** 2)
+
+      return _fn
+
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=jax.devices()[:4])
+    ex_test = self._executor(1.0)
+    sep_args = (x, weights, wi_0, wi_1, wo)
+    fused_args = (x, weights, jnp.concatenate([wi_0, wi_1], axis=-1), wo)
+    for make_loss, args in ((_sep_loss, sep_args), (_fused_loss, fused_args)):
+      argnums = tuple(range(len(args)))
+      ep_value_and_grad = jax.jit(jax.value_and_grad(make_loss(ex_test), argnums=argnums))
+      dense_value_and_grad = jax.jit(jax.value_and_grad(make_loss(m3_moe.DENSE), argnums=argnums))
+      ref_loss, ref_grads = dense_value_and_grad(*args)
+      with jax.set_mesh(mesh):
+        got_loss, got_grads = ep_value_and_grad(*args)
+      np.testing.assert_allclose(np.asarray(got_loss), np.asarray(ref_loss), rtol=1e-4, atol=1e-4)
+      for g_got, g_ref in zip(got_grads, ref_grads):
+        np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-4)
+
+  # `dbf` gives `max_overflow_rounds == ceil(ep_size / dbf) - 1`. `patch_unrolled` replaces `_OVERFLOW_UNROLLED_ROUNDS`
+  # for the trace, `unrolled` is the value then in effect. The scan only covers the rounds left after the unrolled
+  # ones, so a program has exactly one scan of length `overflow_rounds - unrolled`, and none when nothing is left.
+  @parameterized.named_parameters(
+      ("one_round_dbf_2", 2.0, None, 2, 1),
+      ("two_rounds_dbf_1p5", 1.5, None, 2, 2),
+      ("three_rounds_dbf_1", 1.0, None, 2, 3),
+      ("three_rounds_dbf_1_unrolled_1", 1.0, 1, 1, 3),
+  )
+  def test_overflow_rounds_jaxpr_structure(self, dbf, patch_unrolled, unrolled, overflow_rounds):
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 JAX devices.")
+    x, weights, wi_0, wi_1, wo, target = self._inputs()
+    w_gu = jnp.concatenate([wi_0, wi_1], axis=-1)
+
+    def _loss(x_in, w_in, w_gu_in, w_out):
+      y = m3_moe.routed_experts_fused(x_in, w_in, self.FULL_SKEW_IDX, w_gu_in, w_out, executor=self._executor(dbf))
+      return jnp.sum((y - target) ** 2)
+
+    args = (x, weights, w_gu, wo)
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=jax.devices()[:4])
+    unrolled_patch = (
+        mock.patch.object(m3_moe, "_OVERFLOW_UNROLLED_ROUNDS", patch_unrolled)
+        if patch_unrolled
+        else contextlib.nullcontext()
+    )
+    with jax.set_mesh(mesh), unrolled_patch:
+      forward_jaxpr = jax.make_jaxpr(_loss)(*args)
+      grad_jaxpr = jax.make_jaxpr(jax.value_and_grad(_loss))(*args)
+
+    fallback_rounds = overflow_rounds - unrolled
+    expected_scan_lengths = [fallback_rounds] if fallback_rounds > 0 else []
+    self.assertEqual(_jaxpr_scan_lengths(forward_jaxpr), expected_scan_lengths)
+    grad_scan_lengths = _jaxpr_scan_lengths(grad_jaxpr)
+    self.assertEqual(bool(grad_scan_lengths), bool(expected_scan_lengths))
+    self.assertEqual(set(grad_scan_lengths), set(expected_scan_lengths))
+
+
 if __name__ == "__main__":
   absltest.main()
