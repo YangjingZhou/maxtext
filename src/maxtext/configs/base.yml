@@ -117,7 +117,10 @@ reuse_example_batch: 0 # for testing tpu performance, this options repeated uses
 
 
 metrics_file: "" # for testing, local file that stores scalar metrics. if empty, no metrics are written.
-# Null peak convention suppresses perf/mfu; see metric_logger.py.
+# Dense BF16 peak TFLOPs per JAX device, the denominator of `perf/mfu` (see metric_logger.py).
+# None keeps the null-peak convention: the peak is undecided and `perf/mfu` is not reported.
+# Set a positive number to report it, e.g. TPU7x: 2307 BF16 TFLOPs per chip / 2 TensorCores = 1153.5.
+mfu_peak_tflops_per_device: None
 # if true save metrics such as loss and tflops to gcs in {base_output_directory}/{run_name}/metrics/
 gcs_metrics: false
 

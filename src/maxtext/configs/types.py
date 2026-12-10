@@ -4954,6 +4954,15 @@ class Metrics(BaseModel):
   """General configuration for metrics and monitoring."""
 
   metrics_file: None | PathStr = Field(None, description="Local file to store scalar metrics for testing.")
+  mfu_peak_tflops_per_device: None | float = Field(
+      None,
+      description=(
+          "Dense BF16 peak TFLOPs per JAX device, the denominator of `perf/mfu`. When it is a positive finite"
+          " number, `perf/mfu = perf/per_device_tflops_per_sec / mfu_peak_tflops_per_device`. None"
+          " (default) means the peak convention is undecided and `perf/mfu` is not reported. Example:"
+          " TPU7x has 2307 BF16 TFLOPs and 2 TensorCores per chip, i.e. 1153.5 per JAX device."
+      ),
+  )
   gcs_metrics: bool = Field(False, description="If True, save metrics to GCS.")
   save_config_to_gcs: bool = Field(False, description="If True, save config to GCS.")
   record_internal_nn_metrics: int = Field(0, description="Record internal neural network metrics.")
@@ -4962,6 +4971,14 @@ class Metrics(BaseModel):
   enable_wandb: bool = Field(False, description="Enable Weights & Biases logging.")
   wandb_project_name: str = Field("maxtext", description="Weights & Biases project name.")
   wandb_run_name: str = Field("", description="Weights & Biases run name. If empty, a default name is generated.")
+
+  @model_validator(mode="after")
+  def validate_mfu_peak_tflops_per_device(self) -> "Metrics":
+    """Fails fast on a non-finite or non-positive MFU peak; only None (peak undecided) or a positive number is valid."""
+    peak = self.mfu_peak_tflops_per_device
+    if peak is not None and not (math.isfinite(peak) and peak > 0):
+      raise ValueError(f"mfu_peak_tflops_per_device must be a positive finite number or None, got {peak}.")
+    return self
 
 
 class ManagedMLDiagnostics(BaseModel):

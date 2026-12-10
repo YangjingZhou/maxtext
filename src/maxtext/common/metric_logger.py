@@ -156,7 +156,8 @@ class MetadataKey(enum.Enum):
 
 _UNSET = object()
 
-# Null peak convention suppresses `perf/mfu` until hardware peak is decided.
+# Fallback peak for a config that does not carry `mfu_peak_tflops_per_device`. Null peak convention:
+# while the hardware peak is undecided, `perf/mfu` is suppressed.
 MFU_PEAK_TFLOPS_PER_DEVICE = None
 
 
@@ -656,7 +657,8 @@ class MetricLogger:
       metrics["scalar"].update(
           {"perf/per_device_tokens_per_sec": (self.metadata[MetadataKey.PER_DEVICE_TOKENS] / step_time)}
       )
-      # Observation only; no gradient path.
+      # Observation only; no gradient path. `mfu_peak_tflops_per_device` (None = peak undecided, so
+      # no `perf/mfu`) is the dense BF16 peak per JAX device; see its description in configs/types.py.
       peak_tflops = getattr(self.config, "mfu_peak_tflops_per_device", MFU_PEAK_TFLOPS_PER_DEVICE)
       if peak_tflops is not None and float(peak_tflops) > 0.0:
         per_device_tflops_per_sec = self.metadata[MetadataKey.PER_DEVICE_TFLOPS] / step_time
