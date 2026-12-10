@@ -2440,6 +2440,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           sharding=sharding or DefaultSharding(),
       )
     self.mlp_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
+    m3_moe.set_gmm_tile_m_override(int(getattr(c, "moe_gmm_tile_m", 0)), int(getattr(c, "moe_tgmm_tile_m", 0)))
     moe_executor = m3_moe.moe_from_config(c, sharding_obj)
     self.mlp = Qwen3_8SparseMoeBlock(
         emb_dim=emb,

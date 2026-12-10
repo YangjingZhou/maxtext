@@ -2916,6 +2916,8 @@ class Qwen3_8FlashNext(BaseModel):
   )
   split_ngram_parts: int = Field(128, description="Number of embedding shards for PLE.")
   ple_seed: int = Field(1234, description="Hash seed for PLE n-gram hashing.")
+  moe_gmm_tile_m: int = Field(0, description="m3 MoE TPU gmm_v2 tile_m override (0 = kernel heuristic).")
+  moe_tgmm_tile_m: int = Field(0, description="m3 MoE TPU tgmm_v2 tile_m override (0 = kernel heuristic).")
   ple_routed_lookup: bool = Field(
       False,
       description=(

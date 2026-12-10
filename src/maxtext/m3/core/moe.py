@@ -119,6 +119,40 @@ def _pallas_matmul_precision_context(dtype: Any, *, force_fp32: bool = False) ->
   return contextlib.nullcontext()
 
 
+# Optional tile_m overrides for the TPU gmm_v2 / tgmm_v2 kernels (0 = kernel heuristic). Set once from the config
+# (moe_gmm_tile_m / moe_tgmm_tile_m) before tracing; static per compilation.
+_GMM_TILE_M_OVERRIDE = {"gmm": 0, "tgmm": 0}
+
+
+def set_gmm_tile_m_override(gmm_tile_m: int = 0, tgmm_tile_m: int = 0) -> None:
+  _GMM_TILE_M_OVERRIDE["gmm"] = int(gmm_tile_m)
+  _GMM_TILE_M_OVERRIDE["tgmm"] = int(tgmm_tile_m)
+
+
+def _gmm_tiling(gmm_v2):
+  tm = _GMM_TILE_M_OVERRIDE["gmm"]
+  if tm <= 0:
+    return gmm_v2.calculate_tiling
+
+  def fn(dims, *args, **kwargs):
+    t = gmm_v2.calculate_tiling(dims, *args, **kwargs)
+    return dataclasses.replace(t, tile_m=min(tm, dims.size_m))
+
+  return fn
+
+
+def _tgmm_tiling(tgmm_v2):
+  tm = _GMM_TILE_M_OVERRIDE["tgmm"]
+  if tm <= 0:
+    return tgmm_v2.calculate_tgmm_tiling
+
+  def fn(dims, *args, **kwargs):
+    t = tgmm_v2.calculate_tgmm_tiling(dims, *args, **kwargs)
+    return dataclasses.replace(t, tile_m=min(tm, dims.size_m))
+
+  return fn
+
+
 @functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6))
 def _pallas_grouped_matmul(
     lhs: jax.Array,
@@ -162,7 +196,7 @@ def _pallas_grouped_matmul(
           rhs=rhs_pad,
           group_sizes=group_sizes_i32,
           rhs_scale=None,
-          tile_info=gmm_v2.calculate_tiling,
+          tile_info=_gmm_tiling(gmm_v2),
           preferred_element_type=out_dtype,
           maybe_quantize_lhs=False,
       )
@@ -240,7 +274,7 @@ def _pallas_grouped_matmul_bwd(
           rhs=dlhs_rhs,
           group_sizes=group_sizes,
           rhs_scale=None,
-          tile_info=gmm_v2.calculate_tiling,
+          tile_info=_gmm_tiling(gmm_v2),
           preferred_element_type=lhs_pad.dtype,
           maybe_quantize_lhs=False,
           transpose_rhs=kernel_transpose_rhs,
@@ -253,7 +287,7 @@ def _pallas_grouped_matmul_bwd(
           rhs_scale=None,
           precision=eff_prec,
           preferred_element_type=rhs_pad.dtype,
-          tile_info=tgmm_v2.calculate_tgmm_tiling,
+          tile_info=_tgmm_tiling(tgmm_v2),
       )
     dlhs = jnp.where(valid_rows, dlhs_pad[:m, :k].astype(lhs.dtype), jnp.zeros((), dtype=lhs.dtype))
     return dlhs, drhs_pad[:, :k, :n].astype(rhs.dtype), None
