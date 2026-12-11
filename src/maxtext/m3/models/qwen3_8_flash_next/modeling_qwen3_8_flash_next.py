@@ -630,6 +630,40 @@ def jax_chunk_gated_delta_rule(
   return core_out, (final_state if output_final_state else None)
 
 
+def _gdn_shard_map(core, query, key, value, g, beta, segment_ids, sharding):
+  """Runs `core(q, k, v, g, beta, seg)` per device under `shard_map` on multi-device AUTO meshes.
+
+  The recurrence is independent across batch rows and value heads, so batch (and heads, when they are sharded
+  and both head counts divide the shard count) stay sharded; the sequence axis is gathered.
+  """
+  b, _, h_k, _ = key.shape
+  h = value.shape[2]
+  ctx = resolve_auto_mesh_context(sharding, probe=query)
+  if not ctx.active:
+    return core(query, key, value, g, beta, segment_ids)
+  b_spec = ctx.batch_spec(b)
+  head_axes = get_heads_mesh_axes(ctx.sharding)
+  n_head_shards = math.prod(ctx.mesh.shape[ax] for ax in head_axes) if head_axes else 1
+  h_spec = head_axes if (head_axes and h_k % n_head_shards == 0 and h % n_head_shards == 0) else None
+  P = jax.sharding.PartitionSpec
+  x_spec, gb_spec = P(b_spec, None, h_spec, None), P(b_spec, None, h_spec)
+  if segment_ids is None:
+    return jax.shard_map(
+        lambda q, k, v, g_, b_: core(q, k, v, g_, b_, None),
+        mesh=ctx.shmap_mesh,
+        in_specs=(x_spec, x_spec, x_spec, gb_spec, gb_spec),
+        out_specs=x_spec,
+        check_vma=False,
+    )(query, key, value, g, beta)
+  return jax.shard_map(
+      core,
+      mesh=ctx.shmap_mesh,
+      in_specs=(x_spec, x_spec, x_spec, gb_spec, gb_spec, P(b_spec, None)),
+      out_specs=x_spec,
+      check_vma=False,
+  )(query, key, value, g, beta, segment_ids)
+
+
 def jax_recurrent_gated_delta_rule(
     query: jax.Array,
     key: jax.Array,
@@ -731,9 +765,13 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       output_gate_activation: str,
       chunk_inverse: str = "block_doubling",
       matmul_precision: str = "highest",
+      kernel: str = "jax",
       rngs: nnx.Rngs,
   ):
     sharding_obj = sharding or DefaultSharding()
+    if kernel not in ("jax", "tokamax_gdn"):
+      raise ValueError(f"Expected kernel in ('jax', 'tokamax_gdn'), got {kernel!r}.")
+    self.kernel, self.sharding = kernel, sharding_obj
     if matmul_precision not in _GDN_PRECISIONS:
       raise ValueError(f"Expected matmul_precision in {tuple(_GDN_PRECISIONS)}, got {matmul_precision!r}.")
     self.matmul_precision = matmul_precision
@@ -2200,6 +2238,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           output_gate_activation=str(c.gdn_output_gate_activation),
           chunk_inverse=str(c.gdn_chunk_inverse),
           matmul_precision=str(getattr(c, "gdn_matmul_precision", "highest")),
+          kernel=str(getattr(c, "gdn_kernel", "jax")),
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(

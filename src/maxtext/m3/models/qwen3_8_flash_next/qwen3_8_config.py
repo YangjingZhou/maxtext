@@ -65,6 +65,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   gdn_chunk_inverse: Literal["solve", "block_doubling"] = Field("block_doubling")
   gdn_matmul_precision: Literal["highest", "high", "default"] = Field("highest")
   hc_fused: bool = Field(False)
+  gdn_kernel: Literal["jax", "tokamax_gdn"] = Field("jax")
 
   # RoPE & interleaved M-RoPE
   rope_theta: float = Field(10_000_000.0, gt=0.0)
@@ -196,6 +197,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "gdn_chunk_inverse": "gdn_chunk_inverse",
       "gdn_matmul_precision": "gdn_matmul_precision",
       "hc_fused": "hc_fused",
+      "gdn_kernel": "gdn_kernel",
       "rope_max_timescale": "rope_theta",
       "partial_rotary_factor": "partial_rotary_factor",
       "mrope_section": "mrope_section",

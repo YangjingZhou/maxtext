@@ -2845,6 +2845,10 @@ class Qwen3_8FlashNext(BaseModel):
           " the compute dtype (no float32 copies of the residual are saved or re-read in the backward pass)."
       ),
   )
+  gdn_kernel: Literal["jax", "tokamax_gdn"] = Field(
+      "jax",
+      description="Qwen3.8 GDN chunk recurrence implementation: 'jax' (pure-JAX lax.scan over chunks).",
+  )
   qsa_indexer_mask: Literal["gather", "reshape"] = Field(
       "gather",
       description=(
