@@ -42,6 +42,7 @@ from flax import nnx
 import jax
 from jax import checkpoint_policies as cp
 from jax.ad_checkpoint import checkpoint_name
+from jax.experimental import layout as jax_layout
 import jax.numpy as jnp
 import numpy as np
 from maxtext.common.common_types import UntrainableParam
@@ -162,11 +163,29 @@ def shard_batch(x: jax.Array, sharding: Sharding | None = None) -> jax.Array:
   return jax.lax.with_sharding_constraint(x, spec)
 
 
+def pin_hidden_minor_layout(x: jax.Array) -> jax.Array:
+  """Keeps `x` in hidden-minor (row-major) layout.
+
+  With the `tpu7x-32` compile target the TPU backend picks a sequence-minor layout for the 4-stream view of the
+  hyper-connection residual stream (`[batch, seq, 4, 2560]` as `{1,3,2,0}`, i.e. `{1,2,0}` for the flattened
+  `[batch, seq, hc_count * emb_dim]`); the `tpu7x-64` target picks `{3,2,1,0}` / `{2,1,0}` instead. The Jellyfish
+  fusion emitter then fails on the `hc_norm` / `combine` / scan-stacking fusions built on those tensors with
+  "Cannot find a valid window" (libtpu 0.0.51 and 0.0.53.1). Pinning the residual stream and its `hc_norm` output to
+  hidden-minor at every point below makes the same target compile (verified by compiling on CPU with XAOT).
+  `layout_constraint_p` is linear, so the transpose applies the same constraint to the cotangent. The constraint adds
+  no arithmetic; it only fixes the layout.
+  """
+  # Positional: the `Layout` parameter is `major_to_minor`, i.e. row-major = hidden-minor.
+  layout = jax_layout.Layout(tuple(range(x.ndim)))
+  return jax_layout.with_layout_constraint(x, layout)
+
+
 def init_hyper_connection_streams(
     token_embeddings: jax.Array, hc_count: int = 4, *, sharding: Sharding | None = None
 ) -> jax.Array:
   """Initializes residual stream by replicating token embeddings across streams."""
-  return shard_batch(jnp.concatenate([token_embeddings] * hc_count, axis=-1), sharding)
+  streams = jnp.concatenate([token_embeddings] * hc_count, axis=-1)
+  return shard_batch(pin_hidden_minor_layout(streams), sharding)
 
 
 class Qwen3_8GatedResidual(nnx.Module):
@@ -207,7 +226,7 @@ class Qwen3_8GatedResidual(nnx.Module):
     """Mixes multiple residual streams into a single representation."""
     if hyper_input.shape[-1] != self.hc_count * self.emb_dim:
       raise ValueError(f"Expected {self.hc_count * self.emb_dim} features, got {hyper_input.shape[-1]}.")
-    return self._mix(self.hc_norm(hyper_input), hyper_input.dtype)
+    return self._mix(pin_hidden_minor_layout(self.hc_norm(hyper_input)), hyper_input.dtype)
 
   def before_block(self, hyper_input: jax.Array) -> tuple[jax.Array, jax.Array]:
     """Pre-block transformation computing mixed input and injection weights."""
@@ -215,7 +234,7 @@ class Qwen3_8GatedResidual(nnx.Module):
       raise ValueError(f"Expected {self.hc_count * self.emb_dim} features, got {hyper_input.shape[-1]}.")
     if self.block_inject_weight is None:
       raise ValueError("block_inject_weight is None (use_combine=False).")
-    normed = self.hc_norm(hyper_input)
+    normed = pin_hidden_minor_layout(self.hc_norm(hyper_input))
     inject = (2.0 * jax.nn.sigmoid(self.block_inject_weight(normed) / self.hc_count)).astype(hyper_input.dtype)
     return self._mix(normed, hyper_input.dtype), inject
 
@@ -227,7 +246,7 @@ class Qwen3_8GatedResidual(nnx.Module):
   ) -> jax.Array:
     """Injects block output into hyper-connection residual streams."""
     inj = jnp.expand_dims(block_output, axis=-2) * jnp.expand_dims(injection_weights, axis=-1)
-    return (hyper_input + inj.reshape(*hyper_input.shape)).astype(hyper_input.dtype)
+    return pin_hidden_minor_layout((hyper_input + inj.reshape(*hyper_input.shape)).astype(hyper_input.dtype))
 
   def apply_block(
       self,
@@ -2052,7 +2071,9 @@ class Qwen3_8DecoderLayer(nnx.Module):
     """Executes single decoder layer forward pass."""
     hidden_states = checkpoint_name(hidden_states, "decoder_layer_input")
     if self.ple is not None and ple_input_ids is not None:
-      hidden_states = hidden_states + self.ple(hidden_states, ple_input_ids, conv_mask=conv_mask, segment_ids=segment_ids)
+      hidden_states = pin_hidden_minor_layout(
+          hidden_states + self.ple(hidden_states, ple_input_ids, conv_mask=conv_mask, segment_ids=segment_ids)
+      )
     mixed, inject = self.attn_hyper_connection.before_block(hidden_states)
     if self.layer_type == "linear_attention":
       attn_out, s_idx = self.linear_attn(mixed, attention_mask=conv_mask, segment_ids=segment_ids), None
@@ -2666,7 +2687,7 @@ class Qwen3_8Decoder(nnx.Module):
     tok = decoder_input_tokens
     pos, cmask = _positions_and_conv_mask(tok, decoder_positions, decoder_segment_ids)
     pids = tok if cmask is None else jnp.where(cmask.astype(jnp.bool_), tok, self.eos_token_id)
-    tok_emb = shard_batch(self.token_embedder(tok), self.sharding)
+    tok_emb = shard_batch(pin_hidden_minor_layout(self.token_embedder(tok)), self.sharding)
     h, aux_list = (
         init_hyper_connection_streams(tok_emb, hc_count=self.hc_count, sharding=self.sharding),
         [],
@@ -2798,7 +2819,7 @@ class Qwen3_8FlashNextModel(nnx.Module):
       pos, cmask = _positions_and_conv_mask(decoder_input_tokens, decoder_positions, decoder_segment_ids)
       mtp_out = self.mtp(
           h_4stream,
-          shard_batch(self.decoder.token_embedder(next_tok), self.sharding),
+          shard_batch(pin_hidden_minor_layout(self.decoder.token_embedder(next_tok)), self.sharding),
           positions=pos,
           conv_mask=cmask,
           segment_ids=decoder_segment_ids,
