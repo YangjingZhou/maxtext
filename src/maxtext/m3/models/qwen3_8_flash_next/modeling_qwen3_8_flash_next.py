@@ -238,7 +238,8 @@ def _hc_pre_forward(cfg, x, scale, w_down, w_up, w_inject):
   rstd = [jax.lax.rsqrt(jnp.mean(jnp.square(xs), axis=-1, keepdims=True) + eps) for xs in x_s]
   gain = _hc_slices(1.0 + _hc_replicated(scale).astype(f32), k, e)
   normed_s = [(xs * r * g).astype(x.dtype) for xs, r, g in zip(x_s, rstd, gain)]
-  normed_c = jnp.concatenate(normed_s, -1).astype(dt)
+  # `normed_c` is the fused `hc_norm` output: same hidden-minor layout constraint as the reference path.
+  normed_c = pin_hidden_minor_layout(jnp.concatenate(normed_s, -1).astype(dt))
   pre_down = _hc_mm(normed_c, w_down.astype(dt), prec)
   down = jax.nn.silu(pre_down / k)
   up = jax.nn.sigmoid(_hc_mm(down, w_up.astype(dt), prec))
@@ -271,7 +272,7 @@ def _hc_pre_bwd(cfg, res, cts):
   gain = _hc_slices(1.0 + _hc_replicated(scale).astype(f32), k, e)
   xhat = [xs.astype(f32) * r for xs, r in zip(_hc_slices(x, k, e), rstd_s)]
   normed_s = [(xh * g).astype(x.dtype) for xh, g in zip(xhat, gain)]
-  normed_c = jnp.concatenate(normed_s, -1).astype(dt)
+  normed_c = pin_hidden_minor_layout(jnp.concatenate(normed_s, -1).astype(dt))
   up_s = [us.astype(f32) for us in _hc_slices(up, k, e)]
   # Stream mix: mixed = mean_k(up_k * normed_k).
   dm = d_mixed.astype(f32) / k
@@ -345,8 +346,10 @@ class Qwen3_8GatedResidual(nnx.Module):
     if hyper_input.shape[-1] != self.hc_count * self.emb_dim:
       raise ValueError(f"Expected {self.hc_count * self.emb_dim} features, got {hyper_input.shape[-1]}.")
     if self.fused:
+      # The hidden-minor pin of the normed 4-stream residual lives on `normed_c` inside `_hc_pre` (the fused
+      # `hc_norm` output), which is not materialized outside the custom VJP.
       return self._fused_pre(hyper_input, with_inject=False)[0]
-    return self._mix(self.hc_norm(hyper_input), hyper_input.dtype)
+    return self._mix(pin_hidden_minor_layout(self.hc_norm(hyper_input)), hyper_input.dtype)
 
   def _fused_pre(self, hyper_input: jax.Array, *, with_inject: bool) -> tuple[jax.Array, jax.Array | None]:
     lin = self.input_mix_weight_down
@@ -369,7 +372,7 @@ class Qwen3_8GatedResidual(nnx.Module):
       raise ValueError("block_inject_weight is None (use_combine=False).")
     if self.fused:
       return self._fused_pre(hyper_input, with_inject=True)
-    normed = self.hc_norm(hyper_input)
+    normed = pin_hidden_minor_layout(self.hc_norm(hyper_input))
     inject = (2.0 * jax.nn.sigmoid(self.block_inject_weight(normed) / self.hc_count)).astype(hyper_input.dtype)
     return self._mix(normed, hyper_input.dtype), inject
 
@@ -384,7 +387,8 @@ class Qwen3_8GatedResidual(nnx.Module):
       # Same products and adds on emb_dim-wide slices of the 2-D residual (no [..., hc_count, emb_dim] relayout).
       k, e = self.hc_count, self.emb_dim
       parts = [hs + block_output * injection_weights[..., i : i + 1] for i, hs in enumerate(_hc_slices(hyper_input, k, e))]
-      return jnp.concatenate(parts, -1).astype(hyper_input.dtype)
+      # Residual update point: keep the hidden-minor layout constraint of the reference `combine`.
+      return pin_hidden_minor_layout(jnp.concatenate(parts, -1).astype(hyper_input.dtype))
     inj = jnp.expand_dims(block_output, axis=-2) * jnp.expand_dims(injection_weights, axis=-1)
     return pin_hidden_minor_layout((hyper_input + inj.reshape(*hyper_input.shape)).astype(hyper_input.dtype))
 
