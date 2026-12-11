@@ -719,6 +719,7 @@ def tokamax_gdn_chunk_gated_delta_rule_m3(
         segment_ids=seg,
         implementation=implementation,
         mini_batch=mini_batch,
+        vendored=True,  # the m3 `tokamax_gdn` kernel runs the vendored Tokamax of `third_party_gdn`
     )
     return out.astype(out_dtype)
 
