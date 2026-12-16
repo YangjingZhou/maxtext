@@ -413,6 +413,92 @@ def _bwd2_kernel(
       dpinj_ref[rows, :] = jnp.broadcast_to(dpinj_col, (dpinj_col.shape[0], lane_width))
 
 
+def _bwd2_combine_mosaic_kernel(
+    x_ref,
+    dm_ref,
+    z_ref,
+    dzc_ref,
+    rstd_ref,
+    g_ref,
+    wct_ref,
+    wu_ref,
+    dx_ext_ref,
+    bout_ref,
+    pinj_ref,
+    dx_ref,
+    dwct_ref,
+    dg_ref,
+    dbout_ref,
+    dpinj_ref,
+    dxh_scr,
+    dbout_acc,
+    *,
+    k,
+    e,
+    dt,
+    xdt,
+    prec,
+    cw,
+    lane_width,
+):
+  """Pure-Mosaic double-buffered grid=(n_t,) combine+pre pass 2 (`cw=256`, `tb2=128`).
+
+  Eliminates 4x dm/bout re-reads and 640 MiB/call FP32 `dbout_parts` HBM roundtrip while
+  relying 100% on hardware-pipelined Mosaic BlockSpec double-buffering (zero manual async_copy).
+  """
+  @pl.when(pl.program_id(0) == 0)
+  def _init_grads():
+    dwct_ref[...] = jnp.zeros_like(dwct_ref)
+    dg_ref[...] = jnp.zeros_like(dg_ref)
+
+  down = _down(z_ref[...], k, dt)
+  dzc = dzc_ref[...]
+  dzc_t = dzc.T
+  step = _lane_step(cw)
+  dbout_acc[...] = jnp.zeros_like(dbout_acc)
+
+  for i in range(k):
+    off = i * e
+    rstd_cw = _tile_rstd(rstd_ref[i], cw)
+    ps = None
+    for c in range(0, e, cw):
+      sl_e = slice(c, c + cw)
+      sl_h = slice(off + c, off + c + cw)
+      g = g_ref[:, sl_h]
+      xh = x_ref[:, sl_h].astype(_F32) * rstd_cw
+      n = (xh * g).astype(dt)
+      up = jax.nn.sigmoid(_dot(down, wu_ref[:, sl_h], 1, 0, prec))
+      dm = dm_ref[:, sl_e].astype(_F32) / k
+      dn = dm * up + _dot(dzc, wct_ref[:, sl_h], 1, 0, prec)
+      dg_ref[:, sl_h] = dg_ref[:, sl_h] + jnp.sum(dn * xh, axis=0, keepdims=True)
+      dwct_ref[:, sl_h] = dwct_ref[:, sl_h] + _dot(dzc_t, n, 1, 0, prec)
+      dxh = dn * g
+      dxh_scr[:, sl_e] = dxh
+      for q in range(0, cw, step):
+        t_ = dxh[:, q : q + step] * xh[:, q : q + step]
+        ps = t_ if ps is None else ps + t_
+
+    m = jnp.sum(ps, axis=-1, keepdims=True) / e
+    pi_cw = _tile_rstd(pinj_ref[i], cw)
+    dpinj_ps = None
+    for c in range(0, e, cw):
+      sl_e = slice(c, c + cw)
+      sl_h = slice(off + c, off + c + cw)
+      xh = x_ref[:, sl_h].astype(_F32) * rstd_cw
+      dx_f32 = rstd_cw * (dxh_scr[:, sl_e] - xh * m)
+      dx_tot = dx_f32 + dx_ext_ref[:, sl_h].astype(_F32)
+      dx_ref[:, sl_h] = dx_tot.astype(xdt)
+      dbout_acc[:, sl_e] = dbout_acc[:, sl_e] + dx_tot * pi_cw
+      bo_sl = bout_ref[:, sl_e].astype(_F32)
+      for q in range(0, cw, step):
+        dp_ = dx_tot[:, q : q + step] * bo_sl[:, q : q + step]
+        dpinj_ps = dp_ if dpinj_ps is None else dpinj_ps + dp_
+    dpinj_col = jnp.sum(dpinj_ps, axis=-1, keepdims=True)
+    dpinj_ref[i, :, :] = jnp.broadcast_to(dpinj_col, (dpinj_col.shape[0], lane_width))
+
+  dbout_ref[...] = dbout_acc[...].astype(bout_ref.dtype)
+
+
 def _cp(sem, vmem_mb):
   return pltpu.CompilerParams(dimension_semantics=sem, vmem_limit_bytes=vmem_mb * 1024 * 1024)
 
@@ -553,6 +639,7 @@ def bwd_local(
     pinj2=None,
     cw1=None,
     cw2=None,
+    bwd2_single_grid: bool = False,
 ):
   """Returns (dx, dwu, dwc, dg) or (dx, dwu, dwc, dg, dbout, dpinj) when fuse_combine inputs are given."""
   t, h = x2.shape
@@ -593,6 +680,66 @@ def bwd_local(
       ),
       interpret=interpret,
   )(x2, dm, z, dinj, rstd_lanes, g, wu)
+
+  if fuse_combine and bwd2_single_grid:
+    # FP32 x doubles stream buffer VMEM (~68 MiB at tb2_c=128 > 58 MiB TPU v7x limit); clamp to 64.
+    max_tb2_c = 64 if jnp.dtype(xdt) == jnp.float32 else 128
+    tb2_c = _pick_tb(t, min(tb2, max_tb2_c))
+    n_tc = t // tb2_c
+    cw2_c = _cw(e, 256)
+    pinj_lanes = jnp.broadcast_to(pinj2.astype(_F32).T[:, :, None], (k, t, lw))
+    tok_c = lambda w: pl.BlockSpec((tb2_c, w), lambda i: (i, 0))
+    dx, dwct, dg, dbout, dpinj_lanes = pl.pallas_call(
+        functools.partial(
+            _bwd2_combine_mosaic_kernel,
+            k=k,
+            e=e,
+            dt=dt,
+            xdt=xdt,
+            prec=prec,
+            cw=cw2_c,
+            lane_width=lw,
+        ),
+        grid=(n_tc,),
+        in_specs=[
+            tok_c(h),
+            tok_c(e),
+            tok_c(big),
+            tok_c(big),
+            pl.BlockSpec((k, tb2_c, lw), lambda i: (0, i, 0)),
+            _resident((1, h), interpret),
+            _resident((big, h), interpret),
+            _resident((big, h), interpret),
+            tok_c(h),
+            tok_c(e),
+            pl.BlockSpec((k, tb2_c, lw), lambda i: (0, i, 0)),
+        ],
+        out_specs=[
+            tok_c(h),
+            _resident((big, h), interpret),
+            _resident((1, h), interpret),
+            tok_c(e),
+            pl.BlockSpec((k, tb2_c, lw), lambda i: (0, i, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((t, h), xdt),
+            jax.ShapeDtypeStruct((big, h), _F32),
+            jax.ShapeDtypeStruct((1, h), _F32),
+            jax.ShapeDtypeStruct((t, e), bout2.dtype),
+            jax.ShapeDtypeStruct((k, t, lw), _F32),
+        ],
+        scratch_shapes=[
+            pltpu.VMEM((tb2_c, e), _F32),
+            pltpu.VMEM((tb2_c, e), _F32),
+        ],
+        compiler_params=_cp(("arbitrary",), 58),
+        cost_estimate=pl.CostEstimate(
+            flops=6 * t * h * big, transcendentals=t * h, bytes_accessed=2 * t * (3 * h + 3 * e + 2 * big)
+        ),
+        interpret=interpret,
+    )(x2, dm, z, dzc, rstd_lanes, g, wct, wu, dx_ext, bout2, pinj_lanes)
+    dpinj = dpinj_lanes[:, :, 0].T.astype(pinj2.dtype)
+    return dx, dwu, dwct.T, dg, dbout, dpinj
 
   n_t = t // tb2
   pinj_lanes = jnp.broadcast_to(pinj2.astype(_F32).T[:, :, None], (k, t, lw)) if fuse_combine else None
@@ -693,31 +840,55 @@ def _tbs(t: int) -> tuple[int, int, int]:
   return _pick_tb(tp, 256), _pick_tb(tp, 256), _pick_tb(tp, 512)
 
 
-def _run_fwd(cfg, x, g, wc, wu):
-  k, e, eps, dt, _, sharding, interpret = cfg
+def _pack_local(k, e, dt, inj, scale, w_down, w_up, w_inject):
+  """Packs unpadded HC weights into 128-lane-aligned VMEM buffers INSIDE shard_map (zero padded AGs)."""
+  r = w_down.shape[1]
+  big = _round_up(r + k, LANES)
+  h = k * e
+  g = (1.0 + scale.astype(_F32)).reshape(1, h)
+  parts = [w_down.astype(dt)]
+  if inj[0] > r:
+    parts.append(jnp.zeros((h, inj[0] - r), dt))
+  parts.append(w_inject.astype(dt))
+  if big > inj[1]:
+    parts.append(jnp.zeros((h, big - inj[1]), dt))
+  wc = jnp.concatenate(parts, axis=1)
+  wu = jnp.concatenate([w_up.astype(dt), jnp.zeros((big - r, h), dt)], axis=0)
+  return g, wc, wu
 
-  def local(xl, gl, wcl, wul):
+
+def _run_fwd(cfg, x, scale, w_down, w_up, w_inject):
+  k, e, eps, dt, inj, sharding, interpret = cfg
+  wd_c, wu_c, wi_c = w_down.astype(dt), w_up.astype(dt), w_inject.astype(dt)
+
+  def local(xl, sl, wdl, wul, wil):
+    gl, wcl, wul_p = _pack_local(k, e, dt, inj, sl, wdl, wul, wil)
     t = math.prod(xl.shape[:-1])
     tb = _tbs(t)[0]
     x2, t = _flat_pad(xl, tb)
-    mixed, z, injw, rstd = fwd_local(x2, gl, wcl, wul, k=k, e=e, eps=eps, dt=dt, tb=tb, interpret=interpret)
+    mixed, z, injw, rstd = fwd_local(x2, gl, wcl, wul_p, k=k, e=e, eps=eps, dt=dt, tb=tb, interpret=interpret)
     lead = xl.shape[:-1]
     return mixed[:t].reshape(*lead, e), z[:t].reshape(*lead, -1), injw[:t].reshape(*lead, -1), rstd[:t].reshape(*lead, k)
 
   ax = _token_axes(x, sharding)
   if ax is None:
-    return local(x, g, wc, wu)
+    return local(x, scale, wd_c, wu_c, wi_c)
   mesh, spec, _ = ax
   P = jax.sharding.PartitionSpec
   return jax.shard_map(
-      local, mesh=mesh, in_specs=(spec, P(), P(), P()), out_specs=(spec, spec, spec, spec), check_vma=False
-  )(x, g, wc, wu)
+      local, mesh=mesh, in_specs=(spec, P(), P(), P(), P()), out_specs=(spec, spec, spec, spec), check_vma=False
+  )(x, scale, wd_c, wu_c, wi_c)
 
 
-def _run_bwd(cfg, x, z, rstd, dm, dinj, g, wc, wu):
+def _run_bwd(cfg, x, z, rstd, dm, dinj, scale, w_down, w_up, w_inject):
   k, e, _, dt, inj, sharding, interpret = cfg
+  r = w_down.shape[1]
+  wd_c, wu_c, wi_c = w_down.astype(dt), w_up.astype(dt), w_inject.astype(dt)
+  ax = _token_axes(x, sharding)
+  axes = ax[2] if ax is not None else None
 
-  def local(xl, zl, rstdl, dml, dinjl, gl, wcl, wul):
+  def local(xl, zl, rstdl, dml, dinjl, sl, wdl, wul, wil):
+    gl, wcl, wul_p = _pack_local(k, e, dt, inj, sl, wdl, wul, wil)
     t = math.prod(xl.shape[:-1])
     _, tb1, tb2 = _tbs(t)
     tb2 = min(tb2, 256)
@@ -730,38 +901,41 @@ def _run_bwd(cfg, x, z, rstd, dm, dinj, g, wc, wu):
     tp = x2.shape[0]
     tb1, tb2 = _pick_tb(tp, tb1), _pick_tb(tp, tb2)
     dx, dwu, dwc, dg = bwd_local(
-        x2, z2, r2, dm2, di2, gl, wcl, wul, k=k, e=e, dt=dt, inj=inj, tb1=tb1, tb2=tb2, interpret=interpret
+        x2, z2, r2, dm2, di2, gl, wcl, wul_p, k=k, e=e, dt=dt, inj=inj, tb1=tb1, tb2=tb2, interpret=interpret
     )
-    return dx[:t].reshape(xl.shape), dwc[None], dwu[None], dg[None]
+    d_wd = dwc[:, :r]
+    d_wu = dwu[:r]
+    d_wi = dwc[:, inj[0] : inj[1]]
+    if axes is not None:
+      d_wd, d_wu, d_wi, dg = jax.lax.psum((d_wd, d_wu, d_wi, dg), axes)
+    return dx[:t].reshape(xl.shape), d_wd, d_wu, d_wi, dg
 
-  ax = _token_axes(x, sharding)
   if ax is None:
-    dx, dwc, dwu, dg = local(x, z, rstd, dm, dinj, g, wc, wu)
-  else:
-    mesh, spec, axes = ax
-    P = jax.sharding.PartitionSpec
-    part = P(axes, None, None)
-    dx, dwc, dwu, dg = jax.shard_map(
-        local,
-        mesh=mesh,
-        in_specs=(spec, spec, spec, spec, spec, P(), P(), P()),
-        out_specs=(spec, part, part, part),
-        check_vma=False,
-    )(x, z, rstd, dm, dinj, g, wc, wu)
-  return dx, jnp.sum(dwc, 0), jnp.sum(dwu, 0), jnp.sum(dg, 0)
+    return local(x, z, rstd, dm, dinj, scale, wd_c, wu_c, wi_c)
+  mesh, spec, _ = ax
+  P = jax.sharding.PartitionSpec
+  return jax.shard_map(
+      local,
+      mesh=mesh,
+      in_specs=(spec, spec, spec, spec, spec, P(), P(), P(), P()),
+      out_specs=(spec, P(), P(), P(), P()),
+      check_vma=False,
+  )(x, z, rstd, dm, dinj, scale, wd_c, wu_c, wi_c)
 
 
-def _run_combine_fwd(cfg, x_in, bout, pinj, g, wc, wu):
-  k, e, eps, dt, _, sharding, interpret = cfg
+def _run_combine_fwd(cfg, x_in, bout, pinj, scale, w_down, w_up, w_inject):
+  k, e, eps, dt, inj, sharding, interpret = cfg
+  wd_c, wu_c, wi_c = w_down.astype(dt), w_up.astype(dt), w_inject.astype(dt)
 
-  def local(xinl, boutl, pinjl, gl, wcl, wul):
+  def local(xinl, boutl, pinjl, sl, wdl, wul, wil):
+    gl, wcl, wul_p = _pack_local(k, e, dt, inj, sl, wdl, wul, wil)
     t = math.prod(xinl.shape[:-1])
     tb = _tbs(t)[0]
     x2, t = _flat_pad(xinl, tb)
     b2, _ = _flat_pad(boutl, tb)
     p2, _ = _flat_pad(pinjl, tb)
     x_mid, mixed, z, injw, rstd = combine_fwd_local(
-        x2, b2, p2, gl, wcl, wul, k=k, e=e, eps=eps, dt=dt, tb=tb, interpret=interpret
+        x2, b2, p2, gl, wcl, wul_p, k=k, e=e, eps=eps, dt=dt, tb=tb, interpret=interpret
     )
     lead = xinl.shape[:-1]
     return (
@@ -774,18 +948,27 @@ def _run_combine_fwd(cfg, x_in, bout, pinj, g, wc, wu):
 
   ax = _token_axes(x_in, sharding)
   if ax is None:
-    return local(x_in, bout, pinj, g, wc, wu)
+    return local(x_in, bout, pinj, scale, wd_c, wu_c, wi_c)
   mesh, spec, _ = ax
   P = jax.sharding.PartitionSpec
   return jax.shard_map(
-      local, mesh=mesh, in_specs=(spec, spec, spec, P(), P(), P()), out_specs=(spec, spec, spec, spec, spec), check_vma=False
-  )(x_in, bout, pinj, g, wc, wu)
+      local,
+      mesh=mesh,
+      in_specs=(spec, spec, spec, P(), P(), P(), P()),
+      out_specs=(spec, spec, spec, spec, spec),
+      check_vma=False,
+  )(x_in, bout, pinj, scale, wd_c, wu_c, wi_c)
 
 
-def _run_combine_bwd(cfg, x_mid, bout, pinj, z, rstd, dx_mid, dm, dinj, g, wc, wu):
-  k, e, _, dt, inj, sharding, interpret = cfg
+def _run_combine_bwd(cfg, x_mid, bout, pinj, z, rstd, dx_mid, dm, dinj, scale, w_down, w_up, w_inject):
+  k, e, _, dt, inj, sharding, interpret = cfg[:7]
+  r = w_down.shape[1]
+  wd_c, wu_c, wi_c = w_down.astype(dt), w_up.astype(dt), w_inject.astype(dt)
+  ax = _token_axes(x_mid, sharding)
+  axes = ax[2] if ax is not None else None
 
-  def local(xm_l, bout_l, pinj_l, zl, rstdl, dxm_l, dml, dinjl, gl, wcl, wul):
+  def local(xm_l, bout_l, pinj_l, zl, rstdl, dxm_l, dml, dinjl, sl, wdl, wul, wil):
+    gl, wcl, wul_p = _pack_local(k, e, dt, inj, sl, wdl, wul, wil)
     t = math.prod(xm_l.shape[:-1])
     _, tb1, tb2 = _tbs(t)
     # Fused combine backward carries dx_ext, bout, pinj, dbout, dpinj in VMEM; cap tb2 at 256
@@ -810,7 +993,7 @@ def _run_combine_bwd(cfg, x_mid, bout, pinj, z, rstd, dx_mid, dm, dinj, g, wc, w
         di2,
         gl,
         wcl,
-        wul,
+        wul_p,
         k=k,
         e=e,
         dt=dt,
@@ -821,49 +1004,40 @@ def _run_combine_bwd(cfg, x_mid, bout, pinj, z, rstd, dx_mid, dm, dinj, g, wc, w
         dx_ext=dxm2,
         bout2=bo2,
         pinj2=pi2,
+        bwd2_single_grid=bool(cfg[7]) if len(cfg) > 7 else False,
     )
+    d_wd = dwc[:, :r]
+    d_wu = dwu[:r]
+    d_wi = dwc[:, inj[0] : inj[1]]
+    if axes is not None:
+      d_wd, d_wu, d_wi, dg = jax.lax.psum((d_wd, d_wu, d_wi, dg), axes)
     lead = xm_l.shape[:-1]
     return (
         dx[:t].reshape(*lead, k * e),
         dbout[:t].reshape(*lead, e),
         dpinj[:t].reshape(*lead, k),
-        dwc[None],
-        dwu[None],
-        dg[None],
+        d_wd,
+        d_wu,
+        d_wi,
+        dg,
     )
 
-  ax = _token_axes(x_mid, sharding)
   if ax is None:
-    dx, dbout, dpinj, dwc, dwu, dg = local(x_mid, bout, pinj, z, rstd, dx_mid, dm, dinj, g, wc, wu)
-  else:
-    mesh, spec, axes = ax
-    P = jax.sharding.PartitionSpec
-    part = P(axes, None, None)
-    dx, dbout, dpinj, dwc, dwu, dg = jax.shard_map(
-        local,
-        mesh=mesh,
-        in_specs=(spec, spec, spec, spec, spec, spec, spec, spec, P(), P(), P()),
-        out_specs=(spec, spec, spec, part, part, part),
-        check_vma=False,
-    )(x_mid, bout, pinj, z, rstd, dx_mid, dm, dinj, g, wc, wu)
-  return dx, dbout, dpinj, jnp.sum(dwc, 0), jnp.sum(dwu, 0), jnp.sum(dg, 0)
+    return local(x_mid, bout, pinj, z, rstd, dx_mid, dm, dinj, scale, wd_c, wu_c, wi_c)
+  mesh, spec, _ = ax
+  P = jax.sharding.PartitionSpec
+  return jax.shard_map(
+      local,
+      mesh=mesh,
+      in_specs=(spec, spec, spec, spec, spec, spec, spec, spec, P(), P(), P(), P()),
+      out_specs=(spec, spec, spec, P(), P(), P(), P()),
+      check_vma=False,
+  )(x_mid, bout, pinj, z, rstd, dx_mid, dm, dinj, scale, wd_c, wu_c, wi_c)
 
 
 def _pack(cfg, scale, w_down, w_up, w_inject):
-  k, e, _, dt, inj, _, _ = cfg
-  r = w_down.shape[1]
-  big = _round_up(r + k, LANES)
-  h = k * e
-  g = (1.0 + _replicated(scale).astype(_F32)).reshape(1, h)
-  parts = [w_down.astype(dt)]
-  if inj[0] > r:
-    parts.append(jnp.zeros((h, inj[0] - r), dt))
-  parts.append(w_inject.astype(dt))
-  if big > inj[1]:
-    parts.append(jnp.zeros((h, big - inj[1]), dt))
-  wc = jnp.concatenate(parts, axis=1)
-  wu = jnp.concatenate([w_up.astype(dt), jnp.zeros((big - r, h), dt)], axis=0)
-  return g, wc, wu
+  k, e, _, dt, inj, _, _ = cfg[:7]
+  return _pack_local(k, e, dt, inj, _replicated(scale), w_down, w_up, w_inject)
 
 
 def _replicated(v):
@@ -876,9 +1050,9 @@ def _replicated(v):
 def _fwd_impl(cfg, x, scale, w_down, w_up, w_inject):
   k = cfg[0]
   inj = cfg[4]
-  g, wc, wu = _pack(cfg, scale, w_down, w_up, w_inject)
-  mixed, z, injw, rstd = _run_fwd(cfg, x, g, wc, wu)
-  ws = max(wc.shape[1] - LANES, 0)
+  big = _round_up(w_down.shape[1] + k, LANES)
+  mixed, z, injw, rstd = _run_fwd(cfg, x, scale, w_down, w_up, w_inject)
+  ws = max(big - LANES, 0)
   inject = injw[..., inj[0] - ws : inj[0] - ws + k]
   return (mixed, inject), (x, z, rstd, scale, w_down, w_up, w_inject)
 
@@ -893,19 +1067,18 @@ def _bwd_impl(cfg, res, cts):
   inj = cfg[4]
   x, z, rstd, scale, w_down, w_up, w_inject = res
   d_mixed, d_inject = cts
-  r = w_down.shape[1]
-  g, wc, wu = _pack(cfg, scale, w_down, w_up, w_inject)
-  ws = max(wc.shape[1] - LANES, 0)
+  big = _round_up(w_down.shape[1] + k, LANES)
+  ws = max(big - LANES, 0)
   lo = inj[0] - ws
   dinj = jnp.pad(d_inject.astype(_F32), [(0, 0)] * (x.ndim - 1) + [(lo, LANES - lo - k)])
-  dx, dwc, dwu, dg = _run_bwd(cfg, x, z, rstd, d_mixed.astype(x.dtype), dinj, g, wc, wu)
+  dx, d_wd, d_wu, d_wi, dg = _run_bwd(cfg, x, z, rstd, d_mixed.astype(x.dtype), dinj, scale, w_down, w_up, w_inject)
   d_scale = dg.reshape(scale.shape).astype(scale.dtype)
   return (
       dx,
       d_scale,
-      dwc[:, :r].astype(w_down.dtype),
-      dwu[:r].astype(w_up.dtype),
-      dwc[:, inj[0] : inj[1]].astype(w_inject.dtype),
+      d_wd.astype(w_down.dtype),
+      d_wu.astype(w_up.dtype),
+      d_wi.astype(w_inject.dtype),
   )
 
 
@@ -915,9 +1088,9 @@ _hc_pre_pallas.defvjp(_fwd_impl, _bwd_impl)
 def _combine_fwd_impl(cfg, x_in, block_out, prev_inject, scale, w_down, w_up, w_inject):
   k = cfg[0]
   inj = cfg[4]
-  g, wc, wu = _pack(cfg, scale, w_down, w_up, w_inject)
-  x_mid, mixed, z, injw, rstd = _run_combine_fwd(cfg, x_in, block_out, prev_inject, g, wc, wu)
-  ws = max(wc.shape[1] - LANES, 0)
+  big = _round_up(w_down.shape[1] + k, LANES)
+  x_mid, mixed, z, injw, rstd = _run_combine_fwd(cfg[:7], x_in, block_out, prev_inject, scale, w_down, w_up, w_inject)
+  ws = max(big - LANES, 0)
   next_inject = injw[..., inj[0] - ws : inj[0] - ws + k]
   return (x_mid, mixed, next_inject), (x_mid, block_out, prev_inject, z, rstd, scale, w_down, w_up, w_inject)
 
@@ -932,12 +1105,11 @@ def _combine_bwd_impl(cfg, res, cts):
   inj = cfg[4]
   x_mid, block_out, prev_inject, z, rstd, scale, w_down, w_up, w_inject = res
   d_x_mid, d_mixed, d_next_inject = cts
-  r = w_down.shape[1]
-  g, wc, wu = _pack(cfg, scale, w_down, w_up, w_inject)
-  ws = max(wc.shape[1] - LANES, 0)
+  big = _round_up(w_down.shape[1] + k, LANES)
+  ws = max(big - LANES, 0)
   lo = inj[0] - ws
   dinj = jnp.pad(d_next_inject.astype(_F32), [(0, 0)] * (x_mid.ndim - 1) + [(lo, LANES - lo - k)])
-  dx_in, d_bout, d_pinj, dwc, dwu, dg = _run_combine_bwd(
+  dx_in, d_bout, d_pinj, d_wd, d_wu, d_wi, dg = _run_combine_bwd(
       cfg,
       x_mid,
       block_out,
@@ -947,9 +1119,10 @@ def _combine_bwd_impl(cfg, res, cts):
       d_x_mid.astype(x_mid.dtype),
       d_mixed.astype(x_mid.dtype),
       dinj,
-      g,
-      wc,
-      wu,
+      scale,
+      w_down,
+      w_up,
+      w_inject,
   )
   d_scale = dg.reshape(scale.shape).astype(scale.dtype)
   return (
@@ -957,9 +1130,9 @@ def _combine_bwd_impl(cfg, res, cts):
       d_bout,
       d_pinj,
       d_scale,
-      dwc[:, :r].astype(w_down.dtype),
-      dwu[:r].astype(w_up.dtype),
-      dwc[:, inj[0] : inj[1]].astype(w_inject.dtype),
+      d_wd.astype(w_down.dtype),
+      d_wu.astype(w_up.dtype),
+      d_wi.astype(w_inject.dtype),
   )
 
 
@@ -1013,18 +1186,19 @@ def hc_combine_and_pre_pallas(
     scale: jax.Array,
     w_down: jax.Array,
     w_up: jax.Array,
-    w_inject: jax.Array,
+    w_inject: jax.Array | None,
     *,
     hc_count: int,
     eps: float,
     dtype: Any,
     sharding: Any = None,
     interpret: bool | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-  """Fuses `prev_hc.combine(x_in, block_out, prev_inject)` with `next_hc.before_block(x_mid)`.
+    bwd2_single_grid: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+  """Fuses `prev_hc.combine(x_in, block_out, prev_inject)` with `next_hc.before_block(x_mid)` (or `mix_input`).
 
-  Returns `(x_mid [..., k*e], mixed [..., e], next_inject [..., k])` while eliminating the
-  inter-kernel `[..., k*e]` HBM roundtrip in both forward and backward passes.
+  Returns `(x_mid [..., k*e], mixed [..., e], next_inject [..., k] or None when w_inject is None)` while
+  eliminating the inter-kernel `[..., k*e]` HBM roundtrip in both forward and backward passes.
   """
   k = int(hc_count)
   h = x_in.shape[-1]
@@ -1035,5 +1209,11 @@ def hc_combine_and_pre_pallas(
     raise ValueError(f"hc_kernel=pallas needs emb_dim % {LANES} == 0 on TPU, got {e}.")
   big, inj_off, _ = layout(e, k, r)
   del big
-  cfg = (k, e, float(eps), jnp.dtype(dtype), (inj_off, inj_off + k), sharding, interp)
-  return _hc_combine_and_pre_pallas(cfg, x_in, block_out, prev_inject, scale, w_down, w_up, w_inject)
+  with_inject = w_inject is not None
+  if not with_inject:
+    w_inject = jnp.zeros((h, k), w_down.dtype)
+  cfg = (k, e, float(eps), jnp.dtype(dtype), (inj_off, inj_off + k), sharding, interp, bool(bwd2_single_grid))
+  x_mid, mixed, next_inject = _hc_combine_and_pre_pallas(
+      cfg, x_in, block_out, prev_inject, scale, w_down, w_up, w_inject
+  )
+  return x_mid, mixed, (next_inject if with_inject else None)

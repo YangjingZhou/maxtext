@@ -2454,7 +2454,18 @@ class MoEGeneral(BaseModel):
   )
   moe_fsdp_all_gather_sparse_core_id: int = Field(
       0,
-      description="SparseCore ID to pin MoE FSDP all-gathers to when moe_pin_sparse_core_all_gathers is True.",
+      ge=0,
+      description=(
+          "SparseCore ID for pinned MoE FSDP weight all-gathers. M3 also uses this ID for their backward"
+          " reduce-scatters when moe_pin_sparse_core_fsdp_all_gathers and moe_gather_weights_in_shard_map are enabled."
+      ),
+  )
+  moe_gather_weights_in_shard_map: bool = Field(
+      False,
+      description=(
+          "m3 sharded MoE: pass expert weights into the expert shard_map still FSDP-sharded and all-gather them"
+          " inside, so their gradient is reduce-scattered instead of all-reduced from a replicated copy."
+      ),
   )
   moe_ep_all_gather_sparse_core_id: int = Field(
       1,
@@ -3240,6 +3251,14 @@ class Qwen3_8FlashNext(BaseModel):
           " packed token bitmap in VMEM with SMEM empty-tile skipping."
       ),
   )
+  qsa_pallas_block_q: int = Field(
+      0,
+      ge=0,
+      description=(
+          "Optional Q-tile size override for QSA Pallas block-sparse attention and fused indexer (0 = auto, which"
+          " selects b_q=64 / g_chunk=12 on TPU v7x)."
+      ),
+  )
   use_ple_layer: bool = Field(False, description="Whether to use Per-Layer Embedding (PLE).")
   ple_layer_id: int = Field(
       1, description="0-indexed layer where PLE is applied (corresponds to HF 1-indexed ple_layer_ids=[2])."
@@ -3305,6 +3324,78 @@ class Qwen3_8FlashNext(BaseModel):
       ),
   )
   ple_eos_token_id: int = Field(248044, description="EOS token ID used for PLE n-gram boundary resets (HF eos_token_id).")
+  ple_peel_first_cycle: bool = Field(
+      False,
+      description=(
+          "Scanned Qwen3.8 decoder: run the first 4-layer cycle (which holds the PLE layer) outside the layer scan"
+          " so the scan body has no lax.cond around PLE."
+      ),
+  )
+  scan_cycle_unroll: int = Field(
+      1,
+      ge=1,
+      description=(
+          "Scanned Qwen3.8 decoder: unroll factor of the scan over 4-layer cycles (lax.scan unroll). With 2, one"
+          " loop body holds two cycles, so collectives issued at the end of one cycle can overlap the next."
+      ),
+  )
+  qwen38_scan_remat_prevent_cse: bool = Field(
+      True,
+      description=(
+          "Scanned Qwen3.8 decoder: pass prevent_cse to per-sublayer jax.checkpoint inside lax.scan. Defaults to"
+          " True to preserve upstream remat_policy=full peak HBM; set False explicitly to opt into cross-sublayer"
+          " AG/RS overlap or pinned_host offload under custom remat."
+      ),
+  )
+  qwen38_peeled_remat_prevent_cse: bool = Field(
+      True,
+      description=(
+          "Qwen3.8 decoder: pass prevent_cse to jax.checkpoint on peeled cycle 0 and MTP sublayer. Defaults to"
+          " True; set False when using custom device-save remat with spare HBM to remove remaining opt-barriers."
+      ),
+  )
+  qwen38_unroll_single_scan_cycle: bool = Field(
+      False,
+      description=(
+          "Scanned Qwen3.8 decoder: when ple_peel_first_cycle=True leaves only 1 cycle in scan (e.g. 8 layers),"
+          " execute that remaining cycle directly without a 1-trip while barrier and fuse cross-cycle L3->L4 HC."
+      ),
+  )
+  mtp_unified_vocab_tiling: bool = Field(
+      False,
+      description=(
+          "m3 pre-train tiled CE with MTP: compute main and MTP tiled cross-entropy in a single custom_vjp sharing"
+          " one BF16 lm_head all-gather and one FP32 grad_head reduce-scatter (cuts lm_head ICI 3-4x, saves 2.54GB HBM)."
+      ),
+  )
+  moe_per_layer_lb_stats: bool = Field(
+      False,
+      description=(
+          "Qwen3.8 MoE: reduce router load-balancing statistics ([E] f32 sums) immediately inside each layer instead"
+          " of keeping full [B, S, E] router_probs alive across all layers (528 MB -> 36 KB at 8L+MTP, B=7)."
+      ),
+  )
+  skip_param_norm_logging: bool = Field(
+      False,
+      description=(
+          "Skip per-step full-model `learning/param_norm` L2 scan in train_step (saves 3.08 GB HBM read + AR/step"
+          " at 16c 8L when log_step_diagnostics is False)."
+      ),
+  )
+  qwen38_fuse_shared_projections: bool = Field(
+      False,
+      description=(
+          "Qwen3.8 matrix enlargement (checkpoint-compatible): fuse input-shared projections (MoE shared gate+up+"
+          "shared_gate+router, GDN qkv+a+b, QSA q+k+v+index_qk) into single MXU-saturated GEMMs."
+      ),
+  )
+  gdn_rmsnorm_gated_kernel: Literal["jax", "pallas"] = Field(
+      "jax",
+      description=(
+          "Kernel for Qwen3.8 GDN Qwen3_8RMSNormGated ('jax' default, or 'pallas' for fused VMEM Pallas kernel"
+          " cutting ~19 GB/step HBM traffic across 6 GDN layers)."
+      ),
+  )
 
 
 class KimiK3(BaseModel):
@@ -4164,6 +4255,14 @@ class RematAndOffload(BaseModel):
           " applied before wo) it also skips the wo matmul and unpermute, which the weighted combine still replays"
           " for the routing-weight gradient. Default 'remat' recomputes (existing behavior). Not supported with"
           " te_moe_block."
+      ),
+  )
+  moe_swiglu_hidden: RematLocation = Field(
+      RematLocation.REMAT,
+      description=(
+          "Remat policy for the routed MoE post-SwiGLU hidden activation (`silu(gate) * up`) inside m3 grouped"
+          " experts. 'device' or 'offload' under remat_policy=custom skips replaying the gate_up grouped matmul"
+          " during backward. Default 'remat' recomputes."
       ),
   )
   moe_routing_maps: RematLocation = Field(
@@ -9835,6 +9934,7 @@ class MaxTextConfig(
           "moe_mlpwi_0",
           "moe_x_sorted",
           "moe_routed_output",
+          "moe_swiglu_hidden",
           "moe_routing_maps",
           "moe_packed_routing_maps",
           "moe_combined",
@@ -12254,6 +12354,7 @@ class RLConfig(
           "moe_mlpwi_0",
           "moe_x_sorted",
           "moe_routed_output",
+          "moe_swiglu_hidden",
           "moe_routing_maps",
           "moe_packed_routing_maps",
           "moe_combined",

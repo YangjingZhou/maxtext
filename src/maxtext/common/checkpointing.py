@@ -1089,6 +1089,62 @@ def _flat_moe_convert(x, target):
   return y
 
 
+def _gate_up_4d_to_3d_restore_plan(want, stored_weights):
+  """Finds Qwen3.8 MoE `gate_up_proj` weights stored as 4D `(*prefix, 2, I)` when the model wants 3D `(*prefix, 2*I)`.
+
+  Triggered transparently when `moe_gate_up_3d=true` loads an existing 4D checkpoint (e.g. HF-converted scanned or
+  unscanned checkpoints). Because the merged `(2, I) -> (2*I)` axis is unsharded in `moe_gate_up_3d=true`, restoring
+  with `PartitionSpec(*prefix_spec, None, last_spec)` and reshaping locally requires zero cross-device communication.
+  """
+  plan = {}
+
+  def _walk(w, s, path):
+    if isinstance(w, dict):
+      for k, v in w.items():
+        _walk(v, s.get(k) if isinstance(s, dict) else None, path + (k,))
+      return
+    if not path or path[-1] != "gate_up_proj" or s is None:
+      return
+    want_shape = tuple(getattr(w, "shape", ()) or ())
+    stored_shape = tuple(getattr(s, "shape", ()) or ())
+    if (
+        len(stored_shape) < 4
+        or len(want_shape) != len(stored_shape) - 1
+        or stored_shape[-2] != 2
+        or want_shape[:-1] != stored_shape[:-2]
+        or want_shape[-1] != 2 * stored_shape[-1]
+    ):
+      return
+    sharding = getattr(w, "sharding", None)
+    mesh = getattr(sharding, "mesh", None)
+    spec = getattr(sharding, "spec", None)
+    if mesh is not None and spec is not None:
+      padded = tuple(spec) + (None,) * max(0, len(want_shape) - len(spec))
+      stored_spec = jax.sharding.PartitionSpec(*padded[:-1], None, padded[-1])
+      stored_sharding = jax.sharding.NamedSharding(
+          mesh, stored_spec, memory_kind=getattr(sharding, "memory_kind", None)
+      )
+    else:
+      stored_sharding = sharding
+    stored_sds = jax.ShapeDtypeStruct(stored_shape, w.dtype, sharding=stored_sharding)
+    plan[path] = (w, stored_sds)
+
+  _walk(want, stored_weights, ())
+  return plan
+
+
+def _gate_up_4d_to_3d_convert(x, target):
+  """Losslessly reshapes a restored `(*prefix, 2, I)` `gate_up_proj` weight into `(*prefix, 2*I)`."""
+  out_sharding = getattr(target, "sharding", None)
+  if out_sharding is not None:
+    y = jax.jit(lambda a: a.reshape(target.shape).astype(target.dtype), out_shardings=out_sharding)(x)
+  else:
+    y = x.reshape(target.shape).astype(target.dtype)
+  if hasattr(x, "delete"):
+    x.delete()
+  return y
+
+
 def load_params_from_path(
     load_parameters_from_path,
     abstract_unboxed_params,
@@ -1141,9 +1197,11 @@ def load_params_from_path(
     max_logging.log(f"Skipping pre-load shape check, checkpoint metadata unreadable: {e}")
     stored = None
 
-  # Flat routed-expert weights (moe_flat_fsdp_weights): restore the checkpoint's 3D/4D arrays, convert after the load.
+  # Flat routed-expert weights (moe_flat_fsdp_weights) and 4D->3D fused gate_up_proj (moe_gate_up_3d):
+  # restore the checkpoint's on-disk shapes, then reshape/convert losslessly after the load.
   flat_moe_plan = {}
-  if convert_flat_moe_weights and isinstance(stored, dict):
+  gate_up_3d_plan = {}
+  if isinstance(stored, dict):
     stored_root = stored.get(restore_key)
     # An NNX `want` is bare weights, so drop the stored `params` collection level; a Linen `want` keeps it.
     stored_params = (
@@ -1151,13 +1209,22 @@ def load_params_from_path(
         if is_nnx and isinstance(stored_root, dict) and isinstance(stored_root.get("params"), dict)
         else stored_root
     )
-    flat_moe_plan = _flat_moe_restore_plan(want, stored_params)
-    for wpath, (_, stored_sds) in flat_moe_plan.items():
+    if convert_flat_moe_weights:
+      flat_moe_plan = _flat_moe_restore_plan(want, stored_params)
+      for wpath, (_, stored_sds) in flat_moe_plan.items():
+        _set_path(want, wpath, stored_sds)
+      if flat_moe_plan:
+        max_logging.log(
+            f"moe_flat_fsdp_weights: {len(flat_moe_plan)} routed-expert weights will be restored in the checkpoint's"
+            f" 3D layout and converted to the flat layout: {['/'.join(map(str, p)) for p in flat_moe_plan]}"
+        )
+    gate_up_3d_plan = _gate_up_4d_to_3d_restore_plan(want, stored_params)
+    for wpath, (_, stored_sds) in gate_up_3d_plan.items():
       _set_path(want, wpath, stored_sds)
-    if flat_moe_plan:
+    if gate_up_3d_plan:
       max_logging.log(
-          f"moe_flat_fsdp_weights: {len(flat_moe_plan)} routed-expert weights will be restored in the checkpoint's"
-          f" 3D layout and converted to the flat layout: {['/'.join(map(str, p)) for p in flat_moe_plan]}"
+          f"moe_gate_up_3d: {len(gate_up_3d_plan)} 4D gate_up_proj weights will be restored in (*, 2, I) layout"
+          f" and losslessly reshaped to (*, 2*I): {['/'.join(map(str, p)) for p in gate_up_3d_plan]}"
       )
 
   aliased_collections = {}
@@ -1188,6 +1255,9 @@ def load_params_from_path(
     if "params" not in params_collection:
       params_collection["params"] = want
     for wpath, (_, stored_sds) in flat_moe_plan.items():
+      for col_tree in params_collection.values():
+        _set_path(col_tree, wpath, stored_sds)
+    for wpath, (_, stored_sds) in gate_up_3d_plan.items():
       for col_tree in params_collection.values():
         _set_path(col_tree, wpath, stored_sds)
 
@@ -1321,6 +1391,19 @@ def load_params_from_path(
     )
   # Dequantize if checkpoint had companion kernel_scale and target want is unquantized.
   restored_weights = maybe_dequantize_restored_params(restored_weights, want)
+  # Losslessly reshape 4D (*, 2, I) gate_up_proj weights into 3D (*, 2*I) after dequantization (if any).
+  for wpath, (target_sds, stored_sds) in gate_up_3d_plan.items():
+    arr = _lookup_path(restored_weights, wpath)
+    if not isinstance(arr, jax.Array):
+      continue
+    t0 = time.time()
+    converted = _gate_up_4d_to_3d_convert(arr, target_sds)
+    assert _set_path(restored_weights, wpath, converted)
+    _set_path(want, wpath, target_sds)
+    max_logging.log(
+        f"moe_gate_up_3d: reshaped {'/'.join(map(str, wpath))} {tuple(stored_sds.shape)} ->"
+        f" {tuple(converted.shape)} in {time.time() - t0:.1f}s"
+    )
   # Validate against everything the model needs. Rebuilding the expectation from the
   # post-filter request would excuse precisely the weight whose collection the checkpoint
   # lacked -- which is the silent corruption this check exists to catch, not an exemption.

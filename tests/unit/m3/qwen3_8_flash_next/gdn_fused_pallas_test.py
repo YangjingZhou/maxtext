@@ -191,10 +191,13 @@ class GdnFusedSingleKernelTest(parameterized.TestCase):
     for idx, (g, r) in enumerate(zip(ker_grads, ref_grads)):
       self.assertLess(_rel_l2(g, r), 4e-2, msg=f"grad[{idx}]")
 
-  @parameterized.product(packed=(False, True), chunk_size=(64, 128))
-  def test_module_end_to_end_fused_matches_jax(self, packed, chunk_size):
+  @parameterized.product(packing=("none", "segments", "decoder"), chunk_size=(64, 128))
+  def test_module_end_to_end_fused_matches_jax(self, packing, chunk_size):
     b, s, emb, h_k, h_v, d = 2, 256, 256, 2, 6, 128
-    seg = _segments(s) if packed else None
+    seg = _segments(s) if packing != "none" else None
+    mask = None
+    if packing == "decoder":
+      _, mask = m._positions_and_conv_mask(jnp.zeros_like(seg), segment_ids=seg)
     x = jax.random.normal(jax.random.PRNGKey(7), (b, s, emb), dtype=jnp.float32) * 0.5
     w_out = jax.random.normal(jax.random.PRNGKey(8), (b, s, emb), dtype=jnp.float32)
 
@@ -238,7 +241,7 @@ class GdnFusedSingleKernelTest(parameterized.TestCase):
       def run(graph, state, x_in):
         def loss_and_out(st, xi):
           mod = nnx.merge(graph, st)
-          y = mod(xi, segment_ids=seg)
+          y = mod(xi, attention_mask=mask, segment_ids=seg, mask_from_segments=packing == "decoder")
           return jnp.sum(y * w_out), y
         (_, y), (gst, gx) = jax.value_and_grad(loss_and_out, argnums=(0, 1), has_aux=True)(state, x_in)
         return y, gx, gst
@@ -256,6 +259,37 @@ class GdnFusedSingleKernelTest(parameterized.TestCase):
       g_leaf = got_leaves[path]
       err = _rel_l2(g_leaf, r_leaf)
       self.assertLess(err, 2e-4, msg=f"param grad {path}: rel_l2={err}")
+
+  def test_custom_mask_preserves_unfused_semantics(self):
+    module = m.Qwen3_8GatedDeltaNet(
+        emb_dim=32, num_k_heads=1, num_v_heads=2, head_k_dim=8, head_v_dim=8,
+        dtype=jnp.float32, weight_dtype=jnp.float32, output_gate_activation="silu",
+        kernel="tokamax_gdn", tokamax_fused_conv_gate=True, rngs=nnx.Rngs(0),
+    )
+    x = jax.random.normal(jax.random.key(7), (1, 64, 32))
+    # Hide a valid token independently of document and padding boundaries.
+    seg = jnp.ones((1, 64), jnp.int32)
+    mask = seg.at[0, 19].set(0)
+
+    def run():
+      graph, state = nnx.split(module)
+
+      def loss(inputs):
+        out = nnx.merge(graph, state)(inputs, attention_mask=mask, segment_ids=seg)
+        return jnp.sum(out), out
+
+      fn = jax.jit(jax.value_and_grad(loss, has_aux=True))
+      lowered = fn.lower(x)
+      self.assertNotIn("tokamax_gdn_fused_conv_gate_m3", lowered.as_text(debug_info=True))
+      (_, y), dx = lowered.compile()(x)
+      return y, dx
+
+    actual, dx = run()
+    module.tokamax_fused_conv_gate = False
+    expected, dx_ref = run()
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(dx, dx_ref)
+    np.testing.assert_array_equal(dx[0, 19], 0)
 
   def test_remat_checkpoint_compatibility(self):
     b, s, h_k, h_v, d, w_len = 2, 128, 2, 6, 128, 4

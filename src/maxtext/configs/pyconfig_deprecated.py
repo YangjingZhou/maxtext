@@ -551,6 +551,7 @@ def validate_and_assign_remat_tensors(keys):
       "moe_mlpwi_1",
       "moe_mlpwo",
       "moe_routed_output",
+      "moe_swiglu_hidden",
       "te_moe_dispatch_remat_location",
       "query_proj",
       "key_proj",

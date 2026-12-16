@@ -221,6 +221,43 @@ class HcPallasV2Test(parameterized.TestCase):
     for idx, (a, b) in enumerate(zip(pal_p_gs, ref_p_gs)):
       self.assertLess(_rel_l2_f64(a, b), tol, msg=f"{dtype} param_{idx}")
 
+  def test_combine_and_pre_bwd2_single_grid_parity(self):
+    from maxtext.m3.models.qwen3_8_flash_next import hc_pallas
+
+    emb, k, rank = 128, 4, 16
+    keys = jax.random.split(jax.random.key(77), 10)
+    x_in = jax.random.normal(keys[0], (2, 16, k * emb), jnp.bfloat16)
+    bout = jax.random.normal(keys[1], (2, 16, emb), jnp.bfloat16)
+    pinj = jax.random.normal(keys[2], (2, 16, k), jnp.bfloat16)
+    sc = 0.2 * jax.random.normal(keys[3], (k * emb,), jnp.float32)
+    wd = jax.random.normal(keys[4], (k * emb, rank), jnp.bfloat16) * (k * emb) ** -0.5
+    wu = jax.random.normal(keys[5], (rank, k * emb), jnp.bfloat16) * rank ** -0.5
+    wi = jax.random.normal(keys[6], (k * emb, k), jnp.bfloat16) * (k * emb) ** -0.5
+    cx = jax.random.normal(keys[7], (2, 16, k * emb), jnp.float32)
+    cm = jax.random.normal(keys[8], (2, 16, emb), jnp.float32)
+    ci = jax.random.normal(keys[9], (2, 16, k), jnp.float32)
+
+    def run_sg(single_grid):
+      def loss(xi, bo, pi, s, w_d, w_u, w_i):
+        xm, mx, nj = hc_pallas.hc_combine_and_pre_pallas(
+            xi, bo, pi, s, w_d, w_u, w_i,
+            hc_count=k, eps=1e-6, dtype=jnp.bfloat16, interpret=True, bwd2_single_grid=single_grid,
+        )
+        return (
+            jnp.sum(xm.astype(jnp.float32) * cx)
+            + jnp.sum(mx.astype(jnp.float32) * cm)
+            + jnp.sum(nj.astype(jnp.float32) * ci)
+        ), (xm, mx, nj)
+
+      return jax.value_and_grad(loss, argnums=(0, 1, 2, 3, 4, 5, 6), has_aux=True)(x_in, bout, pinj, sc, wd, wu, wi)
+
+    (_, o0), g0 = run_sg(False)
+    (_, o1), g1 = run_sg(True)
+    for a, b in zip(o0, o1):
+      self.assertLess(_rel_l2_f64(a, b), 1e-6)
+    for idx, (a, b) in enumerate(zip(g0, g1)):
+      self.assertLess(_rel_l2_f64(a, b), 5e-4, msg=f"grad_{idx}")
+
 
 if __name__ == "__main__":
   absltest.main()

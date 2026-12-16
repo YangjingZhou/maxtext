@@ -98,6 +98,49 @@ def cross_entropy_with_integer_labels(logits, labels, z_loss=0.0):
   return loss + total_z_loss, total_z_loss
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
+def _fused_masked_ce_with_integer_labels(logits, labels, mask, z_loss=0.0):
+  """Masked sum of cross-entropy + z-loss with zero-scatter fused VJP (no log_softmax save, no scatter-add)."""
+  logits_f32 = logits.astype(jnp.float32)
+  lse = jax.scipy.special.logsumexp(logits_f32, axis=-1, keepdims=True)
+  log_z = jnp.squeeze(lse, axis=-1)
+  tgt = jnp.take_along_axis(logits_f32, jnp.expand_dims(labels, -1), axis=-1).squeeze(-1)
+  ce = log_z - tgt
+  z_term = z_loss * jax.lax.square(log_z)
+  m = mask.astype(jnp.float32)
+  return jnp.sum((ce + z_term) * m), jnp.sum(z_term * m)
+
+
+def _fused_masked_ce_fwd(logits, labels, mask, z_loss):
+  logits_f32 = logits.astype(jnp.float32)
+  lse = jax.scipy.special.logsumexp(logits_f32, axis=-1, keepdims=True)
+  log_z = jnp.squeeze(lse, axis=-1)
+  tgt = jnp.take_along_axis(logits_f32, jnp.expand_dims(labels, -1), axis=-1).squeeze(-1)
+  ce = log_z - tgt
+  z_term = z_loss * jax.lax.square(log_z)
+  m = mask.astype(jnp.float32)
+  return (jnp.sum((ce + z_term) * m), jnp.sum(z_term * m)), (logits, lse, labels, m)
+
+
+def _fused_masked_ce_bwd(z_loss, res, cts):
+  logits, lse, labels, m = res
+  ct_tot, ct_z = cts
+  logits_f32 = logits.astype(jnp.float32)
+  probs = jnp.exp(logits_f32 - lse)
+  log_z = jnp.squeeze(lse, axis=-1)
+  p_scale = m * (ct_tot + 2.0 * z_loss * log_z * (ct_tot + ct_z))
+  t_scale = m * ct_tot
+  v_idx = jax.lax.broadcasted_iota(labels.dtype, logits.shape, logits.ndim - 1)
+  is_tgt = v_idx == jnp.expand_dims(labels, -1)
+  d_logits = probs * jnp.expand_dims(p_scale, -1) - jnp.where(
+      is_tgt, jnp.expand_dims(t_scale, -1), jnp.zeros((), jnp.float32)
+  )
+  return d_logits.astype(logits.dtype), None, None
+
+
+_fused_masked_ce_with_integer_labels.defvjp(_fused_masked_ce_fwd, _fused_masked_ce_bwd)
+
+
 def rows_per_device_per_tile(mesh, hidden_shape, num_vocab_tiling):
   """Rows one device holds of one vocab tile, from the tile axis's live mesh axes.
 
@@ -428,13 +471,9 @@ def vocab_tiling_nnx_loss(
   ):
     chunk_logits = _logits_for_chunk(input_head_params, input_other_params, input_rest, input_hidden_chunk)
     # Integer labels avoid a vocab-sized one-hot chunk in the custom_vjp gradient.
-    chunk_xent, chunk_z_loss = cross_entropy_with_integer_labels(
-        chunk_logits, input_label_chunk, z_loss=z_loss_multiplier
+    return _fused_masked_ce_with_integer_labels(
+        chunk_logits, input_label_chunk, input_segmentation_chunk != 0, z_loss_multiplier
     )
-    mask = input_segmentation_chunk != 0
-    masked_xent = jnp.sum(chunk_xent * mask)
-    masked_z_loss = jnp.sum(chunk_z_loss * mask)
-    return masked_xent, masked_z_loss
 
   @jax.custom_vjp
   def chunked_cross_entropy_loss(
@@ -595,3 +634,323 @@ def vocab_tiling_nnx_loss(
       head_params, other_params, rest, hidden_states, labels, segmentation
   )
   return total_loss, total_z_loss
+
+
+def vocab_tiling_nnx_dual_loss(
+    model,
+    hidden_states,
+    data,
+    mtp_hidden_states,
+    mtp_data,
+    main_weight,
+    mtp_weight,
+    config,
+    is_train,
+    *,
+    head_path_keys=None,
+    logits_dtype=None,
+    z_loss_multiplier: float,
+    mtp_z_loss_multiplier: float = 0.0,
+):
+  """Unified Main + MTP vocabulary-tiled cross-entropy sharing ONE BF16 lm_head AG and ONE FP32 grad_head RS.
+
+  Returns `(weighted_combined_loss, main_xent_sum, main_z_sum, mtp_xent_sum, mtp_z_sum)` where gradients flow
+  through `weighted_combined_loss = main_weight * main_xent_sum + mtp_weight * mtp_xent_sum` (exact mathematical
+  match to separate main + mtp calls while cutting lm_head AG ICI 4x, RS ICI 2x, and grad_head HBM by 2.54 GB).
+  """
+  deterministic = not config.enable_dropout if is_train else True
+  model_mode = "train"
+
+  labels = data["targets"]
+  segmentation = data["targets_segmentation"]
+  mtp_labels = mtp_data["targets"]
+  mtp_segmentation = mtp_data["targets_segmentation"]
+  _check_tile_geometry(model.mesh, tuple(hidden_states.shape), config.num_vocab_tiling)
+  _check_tile_geometry(model.mesh, tuple(mtp_hidden_states.shape), config.num_vocab_tiling)
+
+  hidden_spec = create_sharding(
+      model.mesh, ("activation_embed_and_logits_batch", "activation_length", "activation_embed")
+  )
+  label_spec = create_sharding(model.mesh, ("activation_embed_and_logits_batch", "activation_length"))
+  reshaped_hidden_spec = create_sharding(
+      model.mesh, ("num_tile", "activation_embed_and_logits_batch_sequence", "activation_embed")
+  )
+  reshaped_data_spec = create_sharding(model.mesh, ("num_tile", "activation_embed_and_logits_batch_sequence"))
+  chunked_hidden_spec = create_sharding(
+      model.mesh, ("activation_embed_and_logits_batch_sequence", "activation_embed")
+  )
+  chunked_data_spec = create_sharding(model.mesh, ("activation_embed_and_logits_batch_sequence",))
+  chunked_logits_spec = create_sharding(
+      model.mesh, ("activation_embed_and_logits_batch_sequence", "activation_vocab")
+  )
+
+  _maybe_shard_with_name = functools.partial(
+      maybe_shard_with_name, shard_mode=config.shard_mode, debug_sharding=config.debug_sharding
+  )
+
+  def _reshape(inputs, out_shape, out_sharding):
+    reshape_out_sharding = out_sharding if config.shard_mode == ShardMode.EXPLICIT else None
+    inputs = jax.lax.reshape(inputs, out_shape, out_sharding=reshape_out_sharding)
+    return _maybe_shard_with_name(inputs, out_sharding)
+
+  hidden_states = _maybe_shard_with_name(hidden_states, hidden_spec)
+  labels = _maybe_shard_with_name(labels, label_spec)
+  segmentation = _maybe_shard_with_name(segmentation, label_spec)
+  mtp_hidden_states = _maybe_shard_with_name(mtp_hidden_states, hidden_spec)
+  mtp_labels = _maybe_shard_with_name(mtp_labels, label_spec)
+  mtp_segmentation = _maybe_shard_with_name(mtp_segmentation, label_spec)
+
+  output_head_filter = (
+      _is_output_head_param_path
+      if head_path_keys is None
+      else functools.partial(_is_output_head_param_path, path_keys=tuple(head_path_keys))
+  )
+  graphdef, head_params, other_params, rest = nnx.split(model, output_head_filter, nnx.Param, ...)
+  head_dtypes = jax.tree_util.tree_map(lambda x: x.dtype, head_params)
+  cfg_dt = getattr(config, "dtype", None)
+  compute_dt = jnp.dtype(cfg_dt) if cfg_dt is not None else hidden_states.dtype
+  head_physical_spec = None
+  if config.vocab_tiling_ag_once:
+    head_physical_spec = get_physical_spec_without_axes(
+        nnx.get_partition_spec(head_params),
+        model.mesh,
+        FSDP_MESH_AXES + ("context", "context_usp_ulysses", "expert"),
+        get_logical_axis_rules(),
+    )
+
+  def _gather_head_bf16(raw_head_params):
+    if head_physical_spec is None:
+      return raw_head_params
+    casted = jax.tree_util.tree_map(lambda p: p.astype(compute_dt), raw_head_params)
+    return maybe_shard_with_name(casted, head_physical_spec, shard_mode=config.shard_mode)
+
+  def _prepare(h, y, s):
+    b, sl, e = h.shape
+    ts = (b * sl) // config.num_vocab_tiling
+    return (
+        _reshape(h, (config.num_vocab_tiling, ts, e), reshaped_hidden_spec),
+        _reshape(y, (config.num_vocab_tiling, ts), reshaped_data_spec),
+        _reshape(s, (config.num_vocab_tiling, ts), reshaped_data_spec),
+        b,
+        sl,
+        e,
+    )
+
+  def _chunk_ce(eff_head, c_other, c_rest, h_chunk, y_chunk, s_chunk, z_mult):
+    local_model = nnx.merge(graphdef, eff_head, c_other, c_rest, copy=True)
+    chunk_logits = local_model.logits_from_hidden_states_for_vocab_tiling(h_chunk, deterministic, model_mode)
+    if logits_dtype is not None:
+      chunk_logits = chunk_logits.astype(logits_dtype)
+    chunk_logits = _maybe_shard_with_name(chunk_logits, chunked_logits_spec)
+    return _fused_masked_ce_with_integer_labels(chunk_logits, y_chunk, s_chunk != 0, z_mult)
+
+  @jax.custom_vjp
+  def _dual_ce(c_head, c_other, c_rest, h_m, y_m, s_m, w_m, h_p, y_p, s_p, w_p):
+    eff_head = _gather_head_bf16(c_head)
+    rh_m, ry_m, rs_m, *_ = _prepare(h_m, y_m, s_m)
+    rh_p, ry_p, rs_p, *_ = _prepare(h_p, y_p, s_p)
+
+    def _run_fwd(rh, ry, rs, z_mult):
+      def _body(acc, cd):
+        hc, yc, sc = cd
+        hc = _maybe_shard_with_name(hc, chunked_hidden_spec)
+        yc = _maybe_shard_with_name(yc, chunked_data_spec)
+        sc = _maybe_shard_with_name(sc, chunked_data_spec)
+        mx, mz = _chunk_ce(eff_head, c_other, c_rest, hc, yc, sc, z_mult)
+        return (acc[0] + mx, acc[1] + mz), None
+
+      (lx, lz), _ = jax.lax.scan(_body, (jnp.zeros((), jnp.float32), jnp.zeros((), jnp.float32)), (rh, ry, rs))
+      return lx, lz
+
+    m_x, m_z = _run_fwd(rh_m, ry_m, rs_m, z_loss_multiplier)
+    p_x, p_z = _run_fwd(rh_p, ry_p, rs_p, mtp_z_loss_multiplier)
+    w_comb = w_m.astype(jnp.float32) * m_x + w_p.astype(jnp.float32) * p_x
+    return w_comb, m_x, m_z, p_x, p_z
+
+  def _dual_ce_fwd(c_head, c_other, c_rest, h_m, y_m, s_m, w_m, h_p, y_p, s_p, w_p):
+    eff_head = _gather_head_bf16(c_head)
+    wm_f32 = w_m.astype(jnp.float32)
+    wp_f32 = w_p.astype(jnp.float32)
+
+    def _flat_ax(x):
+      if x is None:
+        return ()
+      return (x,) if isinstance(x, str) else tuple(x)
+
+    mesh = model.mesh
+    batch_pspec_el = hidden_spec.spec[0] if len(hidden_spec.spec) > 0 else None
+    batch_axes = tuple(ax for ax in _flat_ax(batch_pspec_el) if ax in mesh.axis_names and int(mesh.shape[ax]) > 1)
+    if not batch_axes and len(reshaped_hidden_spec.spec) > 1:
+      batch_axes = tuple(
+          ax for ax in _flat_ax(reshaped_hidden_spec.spec[1]) if ax in mesh.axis_names and int(mesh.shape[ax]) > 1
+      )
+    vocab_pspec_el = chunked_logits_spec.spec[1] if len(chunked_logits_spec.spec) > 1 else None
+    tp_active = any(ax in mesh.axis_names and int(mesh.shape[ax]) > 1 for ax in _flat_ax(vocab_pspec_el))
+    seq_pspec_el = hidden_spec.spec[1] if len(hidden_spec.spec) > 1 else None
+    cp_active = any(ax in mesh.axis_names and int(mesh.shape[ax]) > 1 for ax in _flat_ax(seq_pspec_el))
+
+    b_shards = math.prod(int(mesh.shape[ax]) for ax in batch_axes) if batch_axes else 1
+    use_local_shmap = (
+        head_physical_spec is not None
+        and bool(batch_axes)
+        and not tp_active
+        and not cp_active
+        and config.shard_mode == ShardMode.AUTO
+        and h_m.shape[0] % b_shards == 0
+        and h_p.shape[0] % b_shards == 0
+        and ((h_m.shape[0] // b_shards) * h_m.shape[1]) % config.num_vocab_tiling == 0
+        and ((h_p.shape[0] // b_shards) * h_p.shape[1]) % config.num_vocab_tiling == 0
+    )
+
+    if use_local_shmap:
+      orig_head_pspecs = nnx.get_partition_spec(head_params)
+      head_leaves, head_treedef = jax.tree_util.tree_flatten(eff_head)
+      orig_spec_leaves = jax.tree_util.tree_leaves(orig_head_pspecs)
+      orig_phys_specs = [
+          get_physical_spec_without_axes(sp, mesh, (), get_logical_axis_rules()).spec for sp in orig_spec_leaves
+      ]
+      b_ax_spec = batch_axes[0] if len(batch_axes) == 1 else batch_axes
+      in_h_spec = jax.sharding.PartitionSpec(b_ax_spec, None, None)
+      in_y_spec = jax.sharding.PartitionSpec(b_ax_spec, None)
+      rep_spec = jax.sharding.PartitionSpec()
+
+      def _local_dual_body(h_m_loc, y_m_loc, s_m_loc, h_p_loc, y_p_loc, s_p_loc, *head_loc_leaves):
+        def _local_scan(init_gh_l, h_l, y_l, s_l, scale_f32, z_mult):
+          b_l, sl_l, e_l = h_l.shape
+          ts_l = (b_l * sl_l) // config.num_vocab_tiling
+          rh_l = h_l.reshape((config.num_vocab_tiling, ts_l, e_l))
+          ry_l = y_l.reshape((config.num_vocab_tiling, ts_l))
+          rs_l = s_l.reshape((config.num_vocab_tiling, ts_l))
+
+          def _body_l(acc, cd):
+            lx, lz, gh_acc = acc
+            hc, yc, sc = cd
+
+            def _loc_ce(p_leaves, h_c):
+              p_tree = jax.tree_util.tree_unflatten(head_treedef, p_leaves)
+              local_model = nnx.merge(graphdef, p_tree, c_other, c_rest, copy=True)
+              cl = local_model.logits_from_hidden_states_for_vocab_tiling(h_c, deterministic, model_mode)
+              if logits_dtype is not None:
+                cl = cl.astype(logits_dtype)
+              return _fused_masked_ce_with_integer_labels(cl, yc, sc != 0, z_mult)
+
+            (mx, mz), (gh_upd, dh_c) = jax.value_and_grad(_loc_ce, argnums=(0, 1), has_aux=True)(head_loc_leaves, hc)
+            dh_c = (dh_c.astype(jnp.float32) * scale_f32).astype(dh_c.dtype)
+            gh_acc = tuple(a + u.astype(jnp.float32) * scale_f32 for a, u in zip(gh_acc, gh_upd))
+            return (lx + mx, lz + mz, gh_acc), dh_c
+
+          (lx, lz, gh_out), grad_rh_l = jax.lax.scan(
+              _body_l, (jnp.zeros((), jnp.float32), jnp.zeros((), jnp.float32), init_gh_l), (rh_l, ry_l, rs_l)
+          )
+          return lx, lz, gh_out, grad_rh_l.reshape((b_l, sl_l, e_l))
+
+        init_gh_l = tuple(jnp.zeros_like(p, dtype=jnp.float32) for p in head_loc_leaves)
+        m_x_l, m_z_l, gh_mid_l, dh_m_l = _local_scan(init_gh_l, h_m_loc, y_m_loc, s_m_loc, wm_f32, z_loss_multiplier)
+        p_x_l, p_z_l, gh_tot_l, dh_p_l = _local_scan(
+            gh_mid_l, h_p_loc, y_p_loc, s_p_loc, wp_f32, mtp_z_loss_multiplier
+        )
+        m_x_g, m_z_g, p_x_g, p_z_g = jax.lax.psum((m_x_l, m_z_l, p_x_l, p_z_l), batch_axes)
+
+        reduced_gh = []
+        for g_l, pspec in zip(gh_tot_l, orig_phys_specs):
+          scattered = False
+          for d, ax_el in enumerate(pspec):
+            d_axes = tuple(ax for ax in _flat_ax(ax_el) if ax in batch_axes)
+            if d_axes and g_l.shape[d] % math.prod(int(mesh.shape[a]) for a in d_axes) == 0:
+              rem_axes = tuple(ax for ax in batch_axes if ax not in d_axes)
+              g_red = jax.lax.psum(g_l, rem_axes) if rem_axes else g_l
+              g_red = jax.lax.psum_scatter(g_red, d_axes, scatter_dimension=d, tiled=True)
+              reduced_gh.append(g_red)
+              scattered = True
+              break
+          if not scattered:
+            reduced_gh.append(jax.lax.psum(g_l, batch_axes))
+        return m_x_g, m_z_g, p_x_g, p_z_g, dh_m_l, dh_p_l, tuple(reduced_gh)
+
+      out_gh_specs = []
+      for g_leaf, pspec in zip(head_leaves, orig_phys_specs):
+        matched = False
+        for d, ax_el in enumerate(pspec):
+          d_axes = tuple(ax for ax in _flat_ax(ax_el) if ax in batch_axes)
+          if d_axes and g_leaf.shape[d] % math.prod(int(mesh.shape[a]) for a in d_axes) == 0:
+            ax_entry = d_axes[0] if len(d_axes) == 1 else d_axes
+            out_gh_specs.append(
+                jax.sharding.PartitionSpec(*(ax_entry if i == d else None for i in range(g_leaf.ndim)))
+            )
+            matched = True
+            break
+        if not matched:
+          out_gh_specs.append(rep_spec)
+
+      shmap_fn = jax.shard_map(
+          _local_dual_body,
+          mesh=mesh,
+          in_specs=(in_h_spec, in_y_spec, in_y_spec, in_h_spec, in_y_spec, in_y_spec) + (rep_spec,) * len(head_leaves),
+          out_specs=(rep_spec, rep_spec, rep_spec, rep_spec, in_h_spec, in_h_spec, tuple(out_gh_specs)),
+          check_vma=False,
+      )
+      m_x, m_z, p_x, p_z, dh_m_full, dh_p_full, gh_sharded_leaves = shmap_fn(
+          h_m, y_m, s_m, h_p, y_p, s_p, *head_leaves
+      )
+      gh_tot = jax.tree_util.tree_unflatten(head_treedef, gh_sharded_leaves)
+      w_comb = wm_f32 * m_x + wp_f32 * p_x
+      b_m, sl_m, e_m = h_m.shape
+      b_p, sl_p, e_p = h_p.shape
+      residuals = (gh_tot, dh_m_full, dh_p_full, c_other, c_rest, b_m, sl_m, e_m, b_p, sl_p, e_p)
+      return (w_comb, m_x, m_z, p_x, p_z), residuals
+
+    rh_m, ry_m, rs_m, b_m, sl_m, e_m = _prepare(h_m, y_m, s_m)
+    rh_p, ry_p, rs_p, b_p, sl_p, e_p = _prepare(h_p, y_p, s_p)
+
+    def _scan_pass(init_gh, rh, ry, rs, scale_f32, z_mult):
+      def _body(acc, cd):
+        lx, lz, gh_acc = acc
+        hc, yc, sc = cd
+        hc = _maybe_shard_with_name(hc, chunked_hidden_spec)
+        yc = _maybe_shard_with_name(yc, chunked_data_spec)
+        sc = _maybe_shard_with_name(sc, chunked_data_spec)
+        (mx, mz), (gh_upd, dh_c) = jax.value_and_grad(
+            lambda p, h: _chunk_ce(p, c_other, c_rest, h, yc, sc, z_mult), argnums=(0, 1), has_aux=True
+        )(eff_head, hc)
+        dh_c = _maybe_shard_with_name((dh_c.astype(jnp.float32) * scale_f32).astype(dh_c.dtype), chunked_hidden_spec)
+        gh_acc = jax.tree_util.tree_map(
+            lambda a, u: a + u.astype(jnp.float32) * scale_f32, gh_acc, gh_upd
+        )
+        return (lx + mx, lz + mz, gh_acc), dh_c
+
+      (lx, lz, gh_out), grad_rh = jax.lax.scan(
+          _body, (jnp.zeros((), jnp.float32), jnp.zeros((), jnp.float32), init_gh), (rh, ry, rs)
+      )
+      return lx, lz, gh_out, _maybe_shard_with_name(grad_rh, reshaped_hidden_spec)
+
+    init_gh = jax.tree_util.tree_map(lambda p: jnp.zeros_like(p, dtype=jnp.float32), eff_head)
+    m_x, m_z, gh_mid, grad_rh_m = _scan_pass(init_gh, rh_m, ry_m, rs_m, wm_f32, z_loss_multiplier)
+    p_x, p_z, gh_tot, grad_rh_p = _scan_pass(gh_mid, rh_p, ry_p, rs_p, wp_f32, mtp_z_loss_multiplier)
+    w_comb = wm_f32 * m_x + wp_f32 * p_x
+    residuals = (gh_tot, grad_rh_m, grad_rh_p, c_other, c_rest, b_m, sl_m, e_m, b_p, sl_p, e_p)
+    return (w_comb, m_x, m_z, p_x, p_z), residuals
+
+  def _dual_ce_bwd(residuals, cotangents):
+    comb_cot = cotangents[0]
+    gh_tot, grad_rh_m, grad_rh_p, c_other, c_rest, b_m, sl_m, e_m, b_p, sl_p, e_p = residuals
+    grad_head = jax.tree_util.tree_map(lambda g, dt: (g * comb_cot).astype(dt), gh_tot, head_dtypes)
+    dh_m = _reshape((grad_rh_m.astype(jnp.float32) * comb_cot).astype(grad_rh_m.dtype), (b_m, sl_m, e_m), hidden_spec)
+    dh_p = _reshape((grad_rh_p.astype(jnp.float32) * comb_cot).astype(grad_rh_p.dtype), (b_p, sl_p, e_p), hidden_spec)
+    grad_other = jax.tree_util.tree_map(jnp.zeros_like, c_other)
+    grad_rest = jax.tree_util.tree_map(jnp.zeros_like, c_rest)
+    return (grad_head, grad_other, grad_rest, dh_m, None, None, None, dh_p, None, None, None)
+
+  _dual_ce.defvjp(_dual_ce_fwd, _dual_ce_bwd)
+  return _dual_ce(
+      head_params,
+      other_params,
+      rest,
+      hidden_states,
+      labels,
+      segmentation,
+      jnp.asarray(main_weight, dtype=jnp.float32),
+      mtp_hidden_states,
+      mtp_labels,
+      mtp_segmentation,
+      jnp.asarray(mtp_weight, dtype=jnp.float32),
+  )

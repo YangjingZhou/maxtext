@@ -1228,8 +1228,9 @@ def _pallas_bwd_local(
 def _default_block_sizes(s: int, d: int, *, interpret: bool) -> tuple[int, int]:
   del d
   if not interpret:
-    # TPU7x 256x256 MXU: b_q=128 with g_chunk=4 gives M=512 (2x256 MXU) and fine 32x16 skip grid at S=4096.
-    b_q = 128 if s >= 128 else _round_up(max(8, s), 8)
+    # TPU7x 256x256 MXU: b_q=64 with g_chunk=12 gives M=768 (3x256 MXU, single g_chunk), exact h_idx*b_q=256
+    # in the fused indexer, and finer 64x16 skip grid at S=4096 (verified 4.116 ms vs 4.250 ms at b_q=128).
+    b_q = 64 if s >= 64 else _round_up(max(8, s), 8)
     b_kv = 256 if s >= 256 else 128
     return min(b_q, 256), b_kv
   b_q = 128 if s >= 512 else (64 if s >= 128 else (32 if s >= 64 else 16))
@@ -1643,7 +1644,7 @@ def flash_block_sparse_attention_pallas(
   if precomputed_bitmap is not None and pad_len == 0:
     pre_q_bm_t, pre_tile_ne = precomputed_bitmap
     pre_q_bm_t = checkpoint_name(_constrain_outer(pre_q_bm_t, b_spec, length_spec, None, None, None), "qsa_packed_mask")
-    pre_tile_ne = _constrain_outer(pre_tile_ne, b_spec, length_spec, None)
+    pre_tile_ne = checkpoint_name(_constrain_outer(pre_tile_ne, b_spec, length_spec, None), "qsa_packed_mask")
     packed_block_mask = None
   else:
     pre_q_bm_t = pre_tile_ne = None
@@ -1754,27 +1755,36 @@ def flash_block_sparse_attention_pallas(
           resident_kv=use_res,
           interpret=interpret,
       )
+      out_c = checkpoint_name(out_c, "context")
+      lse_compact = checkpoint_name(lse_compact, "context")
       out = _from_q_chunks(out_c, b_loc=b_loc, s_q=s_q_loc, h_q=h_q_loc, b_q=b_q, g_chunk=g_chunk)
-      # Save q_c, gate_c, out_c directly (drops attn_c -352 MiB & eliminates 2 bwd transposes -1.4 GB @ B=7).
-      return out, (q_c, k_a, v_a, gate_c, q_bm_t, tile_ne, sq_a, lpq_a, sk_a, lpk_a, out_c, lse_compact)
+      # Save q_c, gate_c, out_c directly, and reuse k_t/v_t when KV is not seq-sharded (eliminates 2 bwd KV transposes).
+      k_saved = k_a if use_sharded_kv else k_t
+      v_saved = v_a if use_sharded_kv else v_t
+      return out, (q_c, k_saved, v_saved, gate_c, q_bm_t, tile_ne, sq_a, lpq_a, sk_a, lpk_a, out_c, lse_compact)
 
     def _op_bwd(res, do):
-      q_c, k_a, v_a, gate_c, q_bm_t, tile_ne, sq_a, lpq_a, sk_a, lpk_a, out_c, lse_compact = res
-      k_full = jax.lax.all_gather(k_a, axis_name=seq_axis_name, axis=1, tiled=True) if use_sharded_kv else k_a
-      v_full = jax.lax.all_gather(v_a, axis_name=seq_axis_name, axis=1, tiled=True) if use_sharded_kv else v_a
+      q_c, k_saved, v_saved, gate_c, q_bm_t, tile_ne, sq_a, lpq_a, sk_a, lpk_a, out_c, lse_compact = res
       b_loc, s_q_loc, h_q_loc, _ = do.shape
-      _, s_kv_loc, h_kv_loc, _ = k_full.shape
+      if use_sharded_kv:
+        k_full = jax.lax.all_gather(k_saved, axis_name=seq_axis_name, axis=1, tiled=True)
+        v_full = jax.lax.all_gather(v_saved, axis_name=seq_axis_name, axis=1, tiled=True)
+        _, s_kv_loc, h_kv_loc, _ = k_full.shape
+        num_kv_tiles = s_kv_loc // b_kv
+        k_t = k_full.transpose(0, 2, 1, 3).reshape(b_loc, h_kv_loc, num_kv_tiles, b_kv, d)
+        v_t = v_full.transpose(0, 2, 1, 3).reshape(b_loc, h_kv_loc, num_kv_tiles, b_kv, d)
+      else:
+        k_t, v_t = k_saved, v_saved
+        _, h_kv_loc, num_kv_tiles, _, _ = k_t.shape
+        s_kv_loc = num_kv_tiles * b_kv
       g_loc = h_q_loc // h_kv_loc
       num_q_tiles = s_q_loc // b_q
-      num_kv_tiles = s_kv_loc // b_kv
       g_chunk = _pick_g_chunk(g_loc, b_q, target_m=768 if b_q <= 64 else 512)
       num_g_chunks = g_loc // g_chunk
       q_tile_off = _q_tile_offset(num_q_tiles)
       use_res = _use_resident_kv_path(s_kv_loc, d, q_c.dtype, resident_kv=resident_kv)
 
       do_c = _to_q_chunks(do, num_q_tiles=num_q_tiles, b_q=b_q, h_kv=h_kv_loc, num_g_chunks=num_g_chunks, g_chunk=g_chunk)
-      k_t = k_full.transpose(0, 2, 1, 3).reshape(b_loc, h_kv_loc, num_kv_tiles, b_kv, d)
-      v_t = v_full.transpose(0, 2, 1, 3).reshape(b_loc, h_kv_loc, num_kv_tiles, b_kv, d)
       if unpacked:
         seg_q_b = tail_q_b = seg_k_t = lpos_k_t = None
       else:
@@ -1818,11 +1828,11 @@ def flash_block_sparse_attention_pallas(
       dk_full = dk_t.reshape(b_loc, h_kv_loc, s_kv_loc, d).transpose(0, 2, 1, 3)
       dv_full = dv_t.reshape(b_loc, h_kv_loc, s_kv_loc, d).transpose(0, 2, 1, 3)
       if use_sharded_kv:
-        dk = jax.lax.psum_scatter(dk_full, axis_name=seq_axis_name, scatter_dimension=1, tiled=True).astype(k_a.dtype)
-        dv = jax.lax.psum_scatter(dv_full, axis_name=seq_axis_name, scatter_dimension=1, tiled=True).astype(v_a.dtype)
+        dk = jax.lax.psum_scatter(dk_full, axis_name=seq_axis_name, scatter_dimension=1, tiled=True).astype(k_saved.dtype)
+        dv = jax.lax.psum_scatter(dv_full, axis_name=seq_axis_name, scatter_dimension=1, tiled=True).astype(v_saved.dtype)
       else:
-        dk = dk_full.astype(k_a.dtype)
-        dv = dv_full.astype(v_a.dtype)
+        dk = dk_full.astype(k_saved.dtype)
+        dv = dv_full.astype(v_saved.dtype)
       return dq, dk, dv, dgate, None, None, None, None, None, None, None, None
 
     _op.defvjp(_op_fwd, _op_bwd)

@@ -93,23 +93,25 @@ def segmented_causal_dilated_depthwise_conv1d(
 ) -> jax.Array:
   """Dilated causal depthwise Conv1D matching `nnx.Conv(padding="VALID")` tap positions.
 
-  A tap survives only within the same canonical document; padding is 0.
+  Implemented as `kernel_size` dilated shifted multiply-adds (zero `vmap`/gather `scatter-add` in backward,
+  fuses into one elementwise op). A tap survives only within the same canonical document; padding is 0.
   """
   b, s, _ = qkv.shape
-  halo_len = (kernel_size - 1) * dilation
-  seg_2d = jnp.broadcast_to(segment_ids, (b, s))
-  seg_pos = canonicalize_segment_ids(seg_2d)
-  conv_input = jnp.pad(qkv, ((0, 0), (halo_len, 0), (0, 0)))
-  full_seg = jnp.pad(seg_pos, ((0, 0), (halo_len, 0)))
-  conv_input_masked = jnp.where((full_seg > 0)[:, :, None], conv_input, 0.0)
-  tap_idx = jnp.arange(s)[None, :] + jnp.arange(kernel_size)[:, None] * dilation
-  taps = jax.vmap(lambda x: x[tap_idx])(conv_input_masked).transpose(0, 2, 1, 3).astype(jnp.float32)
-  tap_seg = jax.vmap(lambda x: x[tap_idx])(full_seg).transpose(0, 2, 1)
-  same_doc = (tap_seg == seg_pos[:, :, None]) & (seg_pos > 0)[:, :, None]
-  weight = conv_weight[:, 0, :].astype(jnp.float32)
-  out = jnp.einsum("bskc,kc->bsc", jnp.where(same_doc[..., None], taps, 0.0), weight, precision=jax.lax.Precision.HIGHEST)
-  out = jnp.where((seg_pos > 0)[:, :, None], out, 0.0)
-  return out.astype(dtype if dtype is not None else qkv.dtype)
+  seg = canonicalize_segment_ids(jnp.broadcast_to(segment_ids, (b, s)))
+  valid = seg > 0
+  w = conv_weight.reshape(kernel_size, -1).astype(jnp.float32)
+  x = jnp.where(valid[:, :, None], qkv, jnp.zeros((), qkv.dtype)).astype(jnp.float32)
+  acc = x * w[kernel_size - 1]
+  for lag in range(1, kernel_size):
+    shift = lag * dilation
+    if shift >= s:
+      break
+    x_lag = jnp.pad(x[:, : s - shift], ((0, 0), (shift, 0), (0, 0)))
+    seg_lag = jnp.pad(seg[:, : s - shift], ((0, 0), (shift, 0)))
+    same = (seg_lag == seg) & valid
+    acc = acc + jnp.where(same[:, :, None], x_lag, 0.0) * w[kernel_size - 1 - lag]
+  acc = jnp.where(valid[:, :, None], acc, 0.0)
+  return acc.astype(dtype if dtype is not None else qkv.dtype)
 
 
 @dataclasses.dataclass(frozen=True)

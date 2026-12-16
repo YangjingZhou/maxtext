@@ -184,7 +184,17 @@ class TransformConfig(_FrozenConfig):
   named_scopes: bool = Field(True, description="Wrap transformed layers in JAX named scopes for profiling.")
   quantization: QuantizationType = Field(QuantizationType.NONE, description="Post-construction quantization recipe.")
   optimizer_memory_host_offload: bool = Field(False, description="Offload optimizer state to host RAM.")
+  optimizer_device_resident_gib: float = Field(
+      0.0, ge=0.0, description="GiB of optimizer state kept on HBM when optimizer_memory_host_offload=True."
+  )
   parameter_memory_host_offload: bool = Field(False, description="Offload parameters to pinned host RAM.")
+  vocab_tiling_ag_once: bool = Field(
+      False, description="All-gather lm_head once across vocab tiles."
+  )
+  param_update_stochastic_rounding: bool = Field(
+      False, description="Enable stochastic rounding on parameter updates."
+  )
+  param_scan_axis: int = Field(0, ge=0, description="Leading scan axis for stacked layer parameters.")
 
 
 class OptimizerConfig(_FrozenConfig, AdamW):

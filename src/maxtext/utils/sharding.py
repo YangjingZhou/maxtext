@@ -570,14 +570,14 @@ def get_nnx_var_named_sharding_with_scan_axis(v: nnx.Variable, mesh) -> nnx.Vari
       if 0 < orig_len < len(pspec):
         pspec = P(*pspec[:orig_len])
 
-  if metadata.get(DROP_INDIVISIBLE_SHARDING_AXES) and pspec is not None and mesh is not None:
+  if pspec is not None and mesh is not None:
     adjusted_pspec = adjust_pspec_for_indivisible_shapes(pspec, tuple(val.shape), mesh)
-    if adjusted_pspec != pspec:
+    if adjusted_pspec != pspec and metadata.get(DROP_INDIVISIBLE_SHARDING_AXES):
       max_logging.log(
           f"Sharding {pspec} does not divide a variable of shape {tuple(val.shape)} on mesh {dict(mesh.shape)}; using"
           f" {adjusted_pspec} instead."
       )
-      pspec = adjusted_pspec
+    pspec = adjusted_pspec
 
   # pyrefly: ignore[bad-argument-type]
   return v.replace(NamedSharding(mesh, pspec))
@@ -650,12 +650,26 @@ def apply_m3_default_named_sharding(
     # all-`None` and relies on it for FSDP. Sharded specs are kept by `is_unsharded` below.
     path_strs = tuple(str(getattr(k, "key", getattr(k, "attr", k))) for k in path)
     metadata = a_var.get_metadata() if hasattr(a_var, "get_metadata") else {}
-    scan_axis = metadata.get("param_scan_axis")
-    rank = len(getattr(a_var.get_value() if hasattr(a_var, "get_value") else a_var, "shape", ()))
-    unstacked_rank = rank - (1 if scan_axis is not None and rank >= 1 else 0)
-    if isinstance(metadata.get("out_sharding"), jax.sharding.PartitionSpec) and unstacked_rank == 1:
-      return s_var
     cur_sharding = s_var.get_value() if hasattr(s_var, "get_value") else s_var
+    inner_a = a_var.get_value() if hasattr(a_var, "get_value") else a_var
+    shape = getattr(inner_a, "shape", ())
+    rank = len(shape)
+    scan_axis = metadata.get("param_scan_axis")
+    out_sharding = metadata.get("out_sharding")
+    # Scanned `decoder.cycles.*` / `super_block.*` and axis-0 `vmap` stacks of 1D norms (where
+    # `out_sharding` has rank 1 while the stacked parameter has rank 2) carry a leading layer axis
+    # at `d = 0`; never shard it, and detect it before computing `unstacked_rank` so stacked 1D
+    # norms stay replicated while unscanned 2D weights (e.g. `Glm5Sharding` TP=1 `P(None, None)` or
+    # indivisible-fallback `P(None, "fsdp") -> P(None, None)`) still receive FSDP fallback sharding.
+    if scan_axis is None and (
+        "cycles" in path_strs
+        or "super_block" in path_strs
+        or (isinstance(out_sharding, jax.sharding.PartitionSpec) and len(out_sharding) == 1 and rank == 2)
+    ):
+      scan_axis = 0
+    unstacked_rank = rank - (1 if scan_axis is not None and rank >= 1 else 0)
+    if isinstance(out_sharding, jax.sharding.PartitionSpec) and unstacked_rank == 1:
+      return s_var
     is_unsharded = (
         not hasattr(cur_sharding, "spec")
         or cur_sharding.spec == jax.sharding.PartitionSpec()
@@ -663,25 +677,8 @@ def apply_m3_default_named_sharding(
     )
     if not is_unsharded:
       return s_var
-    inner_a = a_var.get_value() if hasattr(a_var, "get_value") else a_var
     if not hasattr(inner_a, "shape"):
       return s_var
-    shape = inner_a.shape
-    # Scanned `decoder.cycles.*` / `super_block.*` and axis-0 `vmap` stacks that prepend a leading `None`
-    # (`P(None, None)` on stacked 1D norms) carry a leading layer axis at `d = 0`; never shard it.
-    # (`ScannedLayers` under `decoder.layers.*` records `param_scan_axis` directly in metadata.)
-    if scan_axis is None and (
-        "cycles" in path_strs
-        or "super_block" in path_strs
-        or (
-            hasattr(cur_sharding, "spec")
-            and isinstance(cur_sharding.spec, jax.sharding.PartitionSpec)
-            and len(cur_sharding.spec) == len(shape)
-            and len(shape) >= 2
-            and cur_sharding.spec[0] is None
-        )
-    ):
-      scan_axis = 0
     for d, dim_size in enumerate(shape):
       if d == scan_axis:
         continue

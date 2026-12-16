@@ -68,6 +68,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   hc_kernel: Literal["jax", "pallas"] = Field("jax")
   gdn_conv_boundary_elementwise: bool = Field(False)
   gdn_kernel: Literal["jax", "tokamax_gdn"] = Field("jax")
+  gdn_rmsnorm_gated_kernel: Literal["jax", "pallas"] = Field("jax")
   gdn_two_phase: bool = Field(False)
   gdn_tokamax_fused_conv_gate: bool = Field(False)
 
@@ -89,6 +90,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   qsa_indexer_local_idx: Literal["gather", "prefix"] = Field("gather")
   qsa_indexer_prefix_no_inner_padding: bool = Field(False)
   qsa_block_sparse_kernel: Literal["jax", "pallas"] = Field("jax")
+  qsa_pallas_block_q: int = Field(0, ge=0)
 
   # Per-Layer Embedding (PLE)
   use_ple_layer: bool = True
@@ -210,6 +212,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "hc_kernel": "hc_kernel",
       "gdn_conv_boundary_elementwise": "gdn_conv_boundary_elementwise",
       "gdn_kernel": "gdn_kernel",
+      "gdn_rmsnorm_gated_kernel": "gdn_rmsnorm_gated_kernel",
       "gdn_two_phase": "gdn_two_phase",
       "gdn_tokamax_fused_conv_gate": "gdn_tokamax_fused_conv_gate",
       "rope_max_timescale": "rope_theta",
@@ -225,6 +228,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "qsa_indexer_local_idx": "qsa_indexer_local_idx",
       "qsa_indexer_prefix_no_inner_padding": "qsa_indexer_prefix_no_inner_padding",
       "qsa_block_sparse_kernel": "qsa_block_sparse_kernel",
+      "qsa_pallas_block_q": "qsa_pallas_block_q",
       "use_ple_layer": "use_ple_layer",
       "ple_layer_id": "ple_layer_id",
       "ple_embed_dim": "ple_embed_dim",
